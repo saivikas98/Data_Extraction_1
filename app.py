@@ -24,7 +24,7 @@ MAX_UPLOAD_FILES = 20
 CACHE_TTL_SECONDS = 1800
 CACHE_MAX_REPORTS = 20
 EXCEL_WIDTH_SAMPLE_ROWS = 500
-APP_SCHEMA_VERSION = "2026.12.15-premixing-sds-appendix-e-v53"
+APP_SCHEMA_VERSION = "2026.12.15-premixing-sds-appendix-e-v54"
 DATE = r"\d{2}/\d{2}/\d{4}"
 TIME = r"\d{2}:\d{2}:\d{2}"
 DATALOG_COLUMNS = {
@@ -293,8 +293,7 @@ def parse_process_summaries(pages):
     frame["Process end"] = frame["Process end"].map(parse_dt)
     frame = (
         frame.drop_duplicates(["Stage", "Machine", "Process start", "Process end"])
-        .sort_values("Source Page")
-        .reset_index(drop=True)
+        .sort_values("Source Page").reset_index(drop=True)
     )
     frame["Run Number"] = frame.groupby(["Stage", "Extruder"], dropna=False).cumcount() + 1
     return frame
@@ -309,8 +308,7 @@ def parse_recipe_settings(pages, summaries):
         return pd.DataFrame(columns=columns)
 
     process_heading_pages = [
-        page_number for page_number, text in enumerate(pages, start=1)
-        if identify_stage(text, "PROCESS")
+        p for p, text in enumerate(pages, start=1) if identify_stage(text, "PROCESS")
     ]
     num_or_na = r"(?:-?\d+(?:[.,]\d+)?|NA|N/A|-)"
     num_only = r"-?\d+(?:[.,]\d+)?"
@@ -399,9 +397,7 @@ def parse_datalogs(pages, summaries):
         ordered_summaries["Run Number"] = ordered_summaries.groupby(["Stage", "Extruder"], dropna=False).cumcount() + 1
 
     for _, summary in ordered_summaries.iterrows():
-        stage = summary["Stage"]
-        machine = summary["Machine"]
-        extruder = summary["Extruder"]
+        stage, machine, extruder = summary["Stage"], summary["Machine"], summary["Extruder"]
         run_number = int(summary.get("Run Number", 1))
         process_start = summary.get("Process start")
         summary_page = int(summary["Source Page"])
@@ -412,7 +408,6 @@ def parse_datalogs(pages, summaries):
 
         pos = bisect.bisect_right(process_heading_pages, summary_page)
         next_process_page = process_heading_pages[pos] if pos < len(process_heading_pages) else len(pages) + 1
-
         stage_datalog_pages = datalog_pages_by_stage.get(stage, [])
         first_pos = bisect.bisect_left(stage_datalog_pages, summary_page)
         candidate_pages = [p for p in stage_datalog_pages[first_pos:] if p < next_process_page]
@@ -501,8 +496,7 @@ def parse_datalogs(pages, summaries):
             extracted_frames.append(pd.concat(run_frames, ignore_index=True))
 
     datalog = (
-        pd.concat(extracted_frames, ignore_index=True)
-        .drop_duplicates()
+        pd.concat(extracted_frames, ignore_index=True).drop_duplicates()
         .sort_values(["Stage", "Extruder", "Run Number", "Source Page", "Source Line"], kind="stable")
         .reset_index(drop=True)
         if extracted_frames else pd.DataFrame()
@@ -517,14 +511,13 @@ def parse_datalogs(pages, summaries):
 
 
 # =============================================================================
-# SHARED PREMIXING RECIPE & HELPER FUNCTIONS
+# SHARED PREMIXING RECIPE, BLOCK & PAIRING HELPERS
 # =============================================================================
 
 def premixing_movement_direction(left_speed, right_speed):
     if pd.isna(left_speed) or pd.isna(right_speed):
         return ""
-    ls, rs = float(left_speed), float(right_speed)
-    tol = PREMIXING_SPEED_DIRECTION_TOLERANCE
+    ls, rs, tol = float(left_speed), float(right_speed), PREMIXING_SPEED_DIRECTION_TOLERANCE
     if ls > tol and rs < -tol:
         return "L-to-R"
     if ls < -tol and rs > tol:
@@ -555,16 +548,14 @@ def get_premixing_recipe_values(settings):
         return fallback
 
     premix["Normalized Parameter"] = (
-        premix["Parameter"].astype(str)
-        .str.replace(r"[^a-zA-Z0-9]+", " ", regex=True)
-        .str.strip().str.casefold()
+        premix["Parameter"].astype(str).str.replace(r"[^a-zA-Z0-9]+", " ", regex=True).str.strip().str.casefold()
     )
-    required_patterns = {
+    req_pats = {
         "volume_step_ml": r".*\bvolume\s+step(?:\s+size)?\b.*",
         "pressure_step_bar": r".*\bpressure\s+step(?:\s+size)?\b.*",
         "repeat_cycles": r".*\brepeat\s+cycle(?:s)?\b.*",
     }
-    optional_patterns = {
+    opt_pats = {
         "initial_pressure_bar": r".*\b(?:initial|start)\s*pressure\b.*|.*\bpressure\s*start\b.*",
         "max_pressure_bar": r".*\b(?:max|maximum)\s*pressure\b.*",
     }
@@ -573,39 +564,23 @@ def get_premixing_recipe_values(settings):
     available_profiles, profiles_by_run = [], {}
     for _, profile_rows in premix.groupby(group_cols, dropna=False, sort=True):
         profile = {}
-        for key, pat in {**required_patterns, **optional_patterns}.items():
+        for key, pat in {**req_pats, **opt_pats}.items():
             matching = profile_rows[profile_rows["Normalized Parameter"].str.match(pat, na=False)]
             numeric = pd.to_numeric(matching.get("Set Value"), errors="coerce").dropna()
             if not numeric.empty:
                 profile[key] = float(numeric.iloc[-1])
 
-        if not set(required_patterns).issubset(profile):
+        if not set(req_pats).issubset(profile):
             continue
         repeat_val = int(round(profile["repeat_cycles"]))
         if profile["volume_step_ml"] <= 0 or profile["pressure_step_bar"] <= 0 or repeat_val < 1:
             continue
 
         source_pages = sorted(profile_rows["Source Page"].dropna().astype(int).unique().tolist())
-        summary_page = (
-            int(profile_rows["Summary Page"].dropna().iloc[0])
-            if "Summary Page" in profile_rows.columns and not profile_rows["Summary Page"].dropna().empty
-            else source_pages[0]
-        )
-        run_number = (
-            int(profile_rows["Run Number"].dropna().iloc[0])
-            if "Run Number" in profile_rows.columns and not profile_rows["Run Number"].dropna().empty
-            else 1
-        )
-        extruder = (
-            int(profile_rows["Extruder"].dropna().iloc[0])
-            if "Extruder" in profile_rows.columns and not profile_rows["Extruder"].dropna().empty
-            else None
-        )
-        machine = (
-            str(profile_rows["Machine"].dropna().iloc[0])
-            if "Machine" in profile_rows.columns and not profile_rows["Machine"].dropna().empty
-            else ""
-        )
+        summary_page = int(profile_rows["Summary Page"].dropna().iloc[0]) if "Summary Page" in profile_rows.columns and not profile_rows["Summary Page"].dropna().empty else source_pages[0]
+        run_number = int(profile_rows["Run Number"].dropna().iloc[0]) if "Run Number" in profile_rows.columns and not profile_rows["Run Number"].dropna().empty else 1
+        extruder = int(profile_rows["Extruder"].dropna().iloc[0]) if "Extruder" in profile_rows.columns and not profile_rows["Extruder"].dropna().empty else None
+        machine = str(profile_rows["Machine"].dropna().iloc[0]) if "Machine" in profile_rows.columns and not profile_rows["Machine"].dropna().empty else ""
         pages_label = f"{source_pages[0]}" if len(source_pages) == 1 else f"{source_pages[0]}-{source_pages[-1]}"
         entry = {
             "volume_step_ml": float(profile["volume_step_ml"]),
@@ -628,18 +603,18 @@ def get_premixing_recipe_values(settings):
         return fallback
 
     selected = max(available_profiles, key=lambda item: (item["summary_page"], item["run_number"], item.get("extruder") or 0))
-    distinct_recipes = {(p["volume_step_ml"], p["pressure_step_bar"], p["repeat_cycles"]) for p in available_profiles}
-    selection_warning = ""
-    if len(distinct_recipes) > 1:
-        profile_text = "; ".join(
+    distinct = {(p["volume_step_ml"], p["pressure_step_bar"], p["repeat_cycles"]) for p in available_profiles}
+    warning = ""
+    if len(distinct) > 1:
+        text = "; ".join(
             f"Ext {p['extruder']} Run {p['run_number']} (p.{p['source_pages']}): "
             f"vol={p['volume_step_ml']:g} mL, press={p['pressure_step_bar']:g} bar, repeat={p['repeat_cycles']}"
             for p in available_profiles
         )
-        selection_warning = (
+        warning = (
             "Different Premixing recipe profiles were detected across runs. "
             "The latest profile is used in Premixing Engineering Analysis; "
-            "premixing_updated matches each run to its own profile. Profiles: " + profile_text
+            "premixing_updated matches each run to its own profile. Profiles: " + text
         )
 
     return {
@@ -650,10 +625,9 @@ def get_premixing_recipe_values(settings):
         "max_pressure_bar": selected["max_pressure_bar"],
         "source": (
             f"Extracted Premixing recipe profile | Run {selected['run_number']} | "
-            f"page(s) {selected['source_pages']}"
-            + (f" | {selected['machine']}" if selected.get("machine") else "")
+            f"page(s) {selected['source_pages']}" + (f" | {selected['machine']}" if selected.get("machine") else "")
         ),
-        "selection_warning": selection_warning,
+        "selection_warning": warning,
         "available_profiles": available_profiles,
         "profiles_by_run": profiles_by_run,
     }
@@ -668,9 +642,7 @@ def normalize_premixing_pressure(actual_pressure):
 
 
 def expected_premixing_left_volume(volume_step_ml, step_volume_ml):
-    if pd.isna(volume_step_ml):
-        return np.nan
-    return 2 * float(volume_step_ml) - float(step_volume_ml)
+    return np.nan if pd.isna(volume_step_ml) else 2 * float(volume_step_ml) - float(step_volume_ml)
 
 
 def premixing_recipe_pressure_step(actual_pressure, pressure_step_bar, initial_pressure_bar=None, max_pressure_bar=PREMIXING_MAX_PRESSURE_BAR):
@@ -688,35 +660,7 @@ def premixing_recipe_pressure_step(actual_pressure, pressure_step_bar, initial_p
     return float(min(base + step_index * step, cap))
 
 
-# =============================================================================
-# PRESENT PREMIXING CALCULATIONS ("Premixing Engineering Analysis" TAB)
-# =============================================================================
-
-def prepare_premixing_engineering_data(premixing_data):
-    if premixing_data.empty:
-        return pd.DataFrame()
-    data = premixing_data.copy()
-    if "Run Number" not in data.columns:
-        data["Run Number"] = 1
-    data["Run Number"] = pd.to_numeric(data["Run Number"], errors="coerce").fillna(1).astype(int)
-    for col in [
-        "Current Cycle", "Loadcell Left (bar)", "Loadcell Right (bar)",
-        "Servo Position Left (mm)", "Servo Position Right (mm)",
-        "Servo Speed Left (mm/s)", "Servo Speed Right (mm/s)",
-    ]:
-        data[col] = pd.to_numeric(data[col], errors="coerce")
-
-    data = data.sort_values(["Extruder", "Run Number", "Source Page", "Source Line"], kind="stable").reset_index(drop=True)
-    data["Elapsed Time (min)"] = data.groupby(["Extruder", "Run Number"])["Date & Time"].transform(
-        lambda v: (v - v.min()).dt.total_seconds() / 60
-    )
-    data["Direction"] = [
-        premixing_movement_direction(l, r)
-        for l, r in zip(data["Servo Speed Left (mm/s)"], data["Servo Speed Right (mm/s)"])
-    ]
-    context = data["Step Name"].fillna("").astype(str).str.casefold().str.contains(r"premix|accumulator|void reduction", regex=True)
-    data.loc[~context, "Direction"] = ""
-
+def _assign_directional_block_ids(data):
     all_ids = []
     for _, group in data.groupby(["Extruder", "Run Number"], sort=False):
         block_id, prior_dir, active = 0, "", False
@@ -733,7 +677,25 @@ def prepare_premixing_engineering_data(premixing_data):
     return data
 
 
-def summarize_premixing_directional_blocks(prepared_data):
+def _prepare_premixing_base(premixing_data):
+    data = premixing_data.copy()
+    if "Run Number" not in data.columns:
+        data["Run Number"] = 1
+    data["Run Number"] = pd.to_numeric(data["Run Number"], errors="coerce").fillna(1).astype(int)
+    for col in [
+        "Current Cycle", "Loadcell Left (bar)", "Loadcell Right (bar)",
+        "Servo Position Left (mm)", "Servo Position Right (mm)",
+        "Servo Speed Left (mm/s)", "Servo Speed Right (mm/s)",
+    ]:
+        data[col] = pd.to_numeric(data[col], errors="coerce")
+    data = data.sort_values(["Extruder", "Run Number", "Source Page", "Source Line"], kind="stable").reset_index(drop=True)
+    data["Elapsed Time (min)"] = data.groupby(["Extruder", "Run Number"])["Date & Time"].transform(
+        lambda v: (v - v.min()).dt.total_seconds() / 60
+    )
+    return data
+
+
+def _summarize_directional_blocks_core(prepared_data, min_block_volume_ml=0.0):
     columns = [
         "Extruder", "Run Number", "Directional Block ID", "Logged Cycle", "Direction",
         "Start Date & Time", "End Date & Time", "Duration (s)",
@@ -752,29 +714,45 @@ def summarize_premixing_directional_blocks(prepared_data):
     output = []
     for (extruder, run_number), run_data in prepared_data.groupby(["Extruder", "Run Number"], sort=True):
         moving = run_data.dropna(subset=["Directional Block ID"])
-        for block_id, group in moving.groupby("Directional Block ID", sort=True):
+        clean_id = 0
+        for raw_block_id, group in moving.groupby("Directional Block ID", sort=True):
             group = group.sort_values(["Source Page", "Source Line"], kind="stable")
             direction = group["Direction"].iloc[0]
             first_index = group.index[0]
             prev_idx = run_data.index[run_data.index < first_index]
             start = run_data.loc[prev_idx[-1]] if len(prev_idx) else group.iloc[0]
             end = group.iloc[-1]
+
             left_delta = float(end["Servo Position Left (mm)"] - start["Servo Position Left (mm)"])
             right_delta = float(end["Servo Position Right (mm)"] - start["Servo Position Right (mm)"])
-            left_vol = abs(left_delta) * PREMIXING_VOLUME_PER_MM_ML
-            right_vol = abs(right_delta) * PREMIXING_VOLUME_PER_MM_ML
+            left_vol = abs(left_delta) * PREMIXING_VOLUME_PER_MM_ML if pd.notna(left_delta) else np.nan
+            right_vol = abs(right_delta) * PREMIXING_VOLUME_PER_MM_ML if pd.notna(right_delta) else np.nan
+
             if direction == "L-to-R":
                 pushed, received = left_vol, right_vol
-                max_push, max_recv = group["Loadcell Left (bar)"].max(), group["Loadcell Right (bar)"].max()
+                max_push = group["Loadcell Left (bar)"].max(skipna=True)
+                max_recv = group["Loadcell Right (bar)"].max(skipna=True)
             else:
                 pushed, received = right_vol, left_vol
-                max_push, max_recv = group["Loadcell Right (bar)"].max(), group["Loadcell Left (bar)"].max()
+                max_push = group["Loadcell Right (bar)"].max(skipna=True)
+                max_recv = group["Loadcell Left (bar)"].max(skipna=True)
+
+            if min_block_volume_ml > 0:
+                max_vol = _nan_safe_max(pushed, received)
+                if pd.notna(max_vol) and max_vol < min_block_volume_ml:
+                    continue
+                clean_id += 1
+                out_block_id = clean_id
+            else:
+                out_block_id = int(raw_block_id)
+
             duration = (end["Date & Time"] - start["Date & Time"]).total_seconds()
             cycles = group["Current Cycle"].dropna()
             logged_cycle = int(cycles.mode().iloc[0]) if not cycles.empty else pd.NA
+            vol_diff = abs(pushed - received) if pd.notna(pushed) and pd.notna(received) else np.nan
             output.append({
                 "Extruder": int(extruder), "Run Number": int(run_number),
-                "Directional Block ID": int(block_id), "Logged Cycle": logged_cycle,
+                "Directional Block ID": out_block_id, "Logged Cycle": logged_cycle,
                 "Direction": direction, "Start Date & Time": start["Date & Time"],
                 "End Date & Time": end["Date & Time"], "Duration (s)": duration,
                 "Start Source Page": int(group["Source Page"].iloc[0]),
@@ -788,18 +766,19 @@ def summarize_premixing_directional_blocks(prepared_data):
                 "Left Movement (mm)": left_delta, "Right Movement (mm)": right_delta,
                 "Left Volume (mL)": left_vol, "Right Volume (mL)": right_vol,
                 "Pushed Volume (mL)": pushed, "Received Volume (mL)": received,
-                "Volume Difference (mL)": abs(pushed - received),
-                "Average Actual Speed (mL/min)": pushed / duration * 60 if duration > 0 else np.nan,
+                "Volume Difference (mL)": vol_diff,
+                "Average Actual Speed (mL/min)": pushed / duration * 60 if pd.notna(pushed) and duration > 0 else np.nan,
                 "Maximum Push Pressure (bar)": max_push, "Maximum Receiving Pressure (bar)": max_recv,
             })
     return pd.DataFrame(output, columns=columns)
 
 
-def pair_premixing_bidirectional_attempts(directional):
+def _pair_bidirectional_attempts_core(directional, enforce_ltr_first=False):
     columns = [
         "Extruder", "Run Number", "Bidirectional Attempt ID", "Pairing Status",
         "Start Date & Time", "End Date & Time",
         "First Direction", "Second Direction", "First Block ID", "Second Block ID",
+        "First Start Source Page", "First Start Source Line",
         "Logged Cycle First", "Logged Cycle Second", "Actual Logged Cycle",
         "L-to-R Pushed Volume (mL)", "R-to-L Pushed Volume (mL)",
         "Representative Achieved Volume (mL)",
@@ -812,12 +791,18 @@ def pair_premixing_bidirectional_attempts(directional):
 
     output = []
     for (extruder, run_number), group in directional.groupby(["Extruder", "Run Number"], sort=True):
-        data = group.sort_values("Start Date & Time", kind="stable").reset_index(drop=True)
+        sort_cols = ["Start Source Page", "Start Source Line", "Start Date & Time"] if enforce_ltr_first else ["Start Date & Time"]
+        data = group.sort_values(sort_cols, kind="stable").reset_index(drop=True)
+        require_ltr = enforce_ltr_first and (data["Direction"] == "L-to-R").any()
         used, attempt_id = set(), 0
+
         for i in range(len(data)):
             if i in used:
                 continue
             first = data.iloc[i]
+            if require_ltr and first["Direction"] != "L-to-R":
+                continue
+
             candidates = []
             for j in range(i + 1, min(i + 4, len(data))):
                 if j in used or data.iloc[j]["Direction"] == first["Direction"]:
@@ -830,6 +815,7 @@ def pair_premixing_bidirectional_attempts(directional):
                 candidates.append((0 if same_cycle else 1, j, second))
             if not candidates:
                 continue
+
             _, j, second = sorted(candidates, key=lambda item: (item[0], item[1]))[0]
             used.update({i, j})
             attempt_id += 1
@@ -851,6 +837,8 @@ def pair_premixing_bidirectional_attempts(directional):
                 "End Date & Time": max(first["End Date & Time"], second["End Date & Time"]),
                 "First Direction": first["Direction"], "Second Direction": second["Direction"],
                 "First Block ID": int(first["Directional Block ID"]), "Second Block ID": int(second["Directional Block ID"]),
+                "First Start Source Page": int(first["Start Source Page"]),
+                "First Start Source Line": int(first["Start Source Line"]),
                 "Logged Cycle First": first["Logged Cycle"], "Logged Cycle Second": second["Logged Cycle"],
                 "Actual Logged Cycle": actual_cycle,
                 "L-to-R Pushed Volume (mL)": ltr["Pushed Volume (mL)"],
@@ -863,6 +851,31 @@ def pair_premixing_bidirectional_attempts(directional):
                 "R-to-L Average Speed (mL/min)": rtl["Average Actual Speed (mL/min)"],
             })
     return pd.DataFrame(output, columns=columns)
+
+
+# =============================================================================
+# PRESENT PREMIXING PIPELINE ("Premixing Engineering Analysis" TAB)
+# =============================================================================
+
+def prepare_premixing_engineering_data(premixing_data):
+    if premixing_data.empty:
+        return pd.DataFrame()
+    data = _prepare_premixing_base(premixing_data)
+    data["Direction"] = [
+        premixing_movement_direction(l, r)
+        for l, r in zip(data["Servo Speed Left (mm/s)"], data["Servo Speed Right (mm/s)"])
+    ]
+    context = data["Step Name"].fillna("").astype(str).str.casefold().str.contains(r"premix|accumulator|void reduction", regex=True)
+    data.loc[~context, "Direction"] = ""
+    return _assign_directional_block_ids(data)
+
+
+def summarize_premixing_directional_blocks(prepared_data):
+    return _summarize_directional_blocks_core(prepared_data, min_block_volume_ml=0.0)
+
+
+def pair_premixing_bidirectional_attempts(directional):
+    return _pair_bidirectional_attempts_core(directional, enforce_ltr_first=False)
 
 
 def reverse_predict_premixing_volume_step(
@@ -945,42 +958,23 @@ def reverse_predict_premixing_volume_step(
 
 
 # =============================================================================
-# UPDATED PREMIXING CALCULATIONS (APPENDIX E 028500-SDS-06 PLC STATE MACHINE)
+# UPDATED PREMIXING PIPELINE (APPENDIX E 028500-SDS-06 PLC STATE MACHINE)
 # =============================================================================
 
 def prepare_premixing_engineering_data_updated(premixing_data):
     """Isolate explicit Step 35 (L-to-R) and Step 65 (R-to-L) strokes per run."""
     if premixing_data.empty:
         return pd.DataFrame()
-    data = premixing_data.copy()
-    if "Run Number" not in data.columns:
-        data["Run Number"] = 1
-    data["Run Number"] = pd.to_numeric(data["Run Number"], errors="coerce").fillna(1).astype(int)
-    for col in [
-        "Current Cycle", "Loadcell Left (bar)", "Loadcell Right (bar)",
-        "Servo Position Left (mm)", "Servo Position Right (mm)",
-        "Servo Speed Left (mm/s)", "Servo Speed Right (mm/s)",
-    ]:
-        data[col] = pd.to_numeric(data[col], errors="coerce")
-
-    data = data.sort_values(["Extruder", "Run Number", "Source Page", "Source Line"], kind="stable").reset_index(drop=True)
-    data["Elapsed Time (min)"] = data.groupby(["Extruder", "Run Number"])["Date & Time"].transform(
-        lambda v: (v - v.min()).dt.total_seconds() / 60
-    )
-
-    norm_step = (
-        data["Step Name"].fillna("").astype(str)
-        .str.replace(r"\s+", " ", regex=True).str.strip().str.casefold()
-    )
-    # Exclude non-movement steps (Step 0/4/10/20/30/40/50/60/70/80/90/100/110/120/129/130/199/200).
-    excluded_step = norm_step.str.contains(
+    data = _prepare_premixing_base(premixing_data)
+    norm_step = data["Step Name"].fillna("").astype(str).str.replace(r"\s+", " ", regex=True).str.strip().str.casefold()
+    excluded = norm_step.str.contains(
         r"move\s+to\s+start|start\s+premix|calculate\s+positions|stop\s+accumulators|"
         r"void\s+reduction|check\s+if|check\s+recipe|set\s+message|operator:|"
         r"premix(?:ing)?\s+done|premix\s+completed|error",
         regex=True,
     )
-    explicit_ltr = norm_step.str.contains(r"premix\s+to\s+accumulator\s+right", regex=True) & ~excluded_step
-    explicit_rtl = norm_step.str.contains(r"premix\s+to\s+accumulator\s+left", regex=True) & ~excluded_step
+    explicit_ltr = norm_step.str.contains(r"premix\s+to\s+accumulator\s+right", regex=True) & ~excluded
+    explicit_rtl = norm_step.str.contains(r"premix\s+to\s+accumulator\s+left", regex=True) & ~excluded
 
     directions = np.full(len(data), "", dtype=object)
     if (explicit_ltr | explicit_rtl).any():
@@ -991,181 +985,20 @@ def prepare_premixing_engineering_data_updated(premixing_data):
             premixing_movement_direction(l, r)
             for l, r in zip(data["Servo Speed Left (mm/s)"], data["Servo Speed Right (mm/s)"])
         ], dtype=object)
-        valid_context = norm_step.str.contains(r"premix|accumulator", regex=True) & ~excluded_step
-        directions[valid_context.to_numpy()] = speed_dirs[valid_context.to_numpy()]
+        valid_ctx = norm_step.str.contains(r"premix|accumulator", regex=True) & ~excluded
+        directions[valid_ctx.to_numpy()] = speed_dirs[valid_ctx.to_numpy()]
 
-    directions[excluded_step.to_numpy()] = ""
+    directions[excluded.to_numpy()] = ""
     data["Direction"] = directions
-
-    all_ids = []
-    for _, group in data.groupby(["Extruder", "Run Number"], sort=False):
-        block_id, prior_dir, active = 0, "", False
-        for d in group["Direction"]:
-            if d:
-                if not active or d != prior_dir:
-                    block_id += 1
-                all_ids.append(block_id)
-                active, prior_dir = True, d
-            else:
-                all_ids.append(pd.NA)
-                active, prior_dir = False, ""
-    data["Directional Block ID"] = pd.array(all_ids, dtype="Int64")
-    return data
+    return _assign_directional_block_ids(data)
 
 
 def summarize_premixing_directional_blocks_updated(prepared_data):
-    """Summarize directional Premixing strokes, filtering < 0.5 mL micro-jitter."""
-    columns = [
-        "Extruder", "Run Number", "Directional Block ID", "Logged Cycle", "Direction",
-        "Start Date & Time", "End Date & Time", "Duration (s)",
-        "Start Source Page", "End Source Page", "Start Source Line", "End Source Line",
-        "Left Start Position (mm)", "Left End Position (mm)",
-        "Right Start Position (mm)", "Right End Position (mm)",
-        "Left Movement (mm)", "Right Movement (mm)",
-        "Left Volume (mL)", "Right Volume (mL)",
-        "Pushed Volume (mL)", "Received Volume (mL)",
-        "Volume Difference (mL)", "Average Actual Speed (mL/min)",
-        "Maximum Push Pressure (bar)", "Maximum Receiving Pressure (bar)",
-    ]
-    if prepared_data.empty:
-        return pd.DataFrame(columns=columns)
-
-    output = []
-    for (extruder, run_number), run_data in prepared_data.groupby(["Extruder", "Run Number"], sort=True):
-        moving = run_data.dropna(subset=["Directional Block ID"])
-        clean_block_id = 0
-        for _, group in moving.groupby("Directional Block ID", sort=True):
-            group = group.sort_values(["Source Page", "Source Line"], kind="stable")
-            direction = group["Direction"].iloc[0]
-            first_index = group.index[0]
-            prev_idx = run_data.index[run_data.index < first_index]
-            start = run_data.loc[prev_idx[-1]] if len(prev_idx) else group.iloc[0]
-            end = group.iloc[-1]
-
-            left_delta = float(end["Servo Position Left (mm)"] - start["Servo Position Left (mm)"])
-            right_delta = float(end["Servo Position Right (mm)"] - start["Servo Position Right (mm)"])
-            left_vol = abs(left_delta) * PREMIXING_VOLUME_PER_MM_ML if pd.notna(left_delta) else np.nan
-            right_vol = abs(right_delta) * PREMIXING_VOLUME_PER_MM_ML if pd.notna(right_delta) else np.nan
-
-            if direction == "L-to-R":
-                pushed, received = left_vol, right_vol
-                max_push = group["Loadcell Left (bar)"].max(skipna=True)
-                max_recv = group["Loadcell Right (bar)"].max(skipna=True)
-            else:
-                pushed, received = right_vol, left_vol
-                max_push = group["Loadcell Right (bar)"].max(skipna=True)
-                max_recv = group["Loadcell Left (bar)"].max(skipna=True)
-
-            max_vol = _nan_safe_max(pushed, received)
-            if pd.notna(max_vol) and max_vol < PREMIXING_MIN_BLOCK_VOLUME_ML:
-                continue
-
-            clean_block_id += 1
-            duration = (end["Date & Time"] - start["Date & Time"]).total_seconds()
-            cycles = group["Current Cycle"].dropna()
-            logged_cycle = int(cycles.mode().iloc[0]) if not cycles.empty else pd.NA
-            vol_diff = abs(pushed - received) if pd.notna(pushed) and pd.notna(received) else np.nan
-            output.append({
-                "Extruder": int(extruder), "Run Number": int(run_number),
-                "Directional Block ID": clean_block_id, "Logged Cycle": logged_cycle,
-                "Direction": direction, "Start Date & Time": start["Date & Time"],
-                "End Date & Time": end["Date & Time"], "Duration (s)": duration,
-                "Start Source Page": int(group["Source Page"].iloc[0]),
-                "End Source Page": int(group["Source Page"].iloc[-1]),
-                "Start Source Line": int(group["Source Line"].iloc[0]),
-                "End Source Line": int(group["Source Line"].iloc[-1]),
-                "Left Start Position (mm)": start["Servo Position Left (mm)"],
-                "Left End Position (mm)": end["Servo Position Left (mm)"],
-                "Right Start Position (mm)": start["Servo Position Right (mm)"],
-                "Right End Position (mm)": end["Servo Position Right (mm)"],
-                "Left Movement (mm)": left_delta, "Right Movement (mm)": right_delta,
-                "Left Volume (mL)": left_vol, "Right Volume (mL)": right_vol,
-                "Pushed Volume (mL)": pushed, "Received Volume (mL)": received,
-                "Volume Difference (mL)": vol_diff,
-                "Average Actual Speed (mL/min)": pushed / duration * 60 if pd.notna(pushed) and duration > 0 else np.nan,
-                "Maximum Push Pressure (bar)": max_push, "Maximum Receiving Pressure (bar)": max_recv,
-            })
-    return pd.DataFrame(output, columns=columns)
+    return _summarize_directional_blocks_core(prepared_data, min_block_volume_ml=PREMIXING_MIN_BLOCK_VOLUME_ML)
 
 
 def pair_premixing_bidirectional_attempts_updated(directional):
-    """Pair Step 35 (L-to-R) with its following Step 65 (R-to-L) within each run."""
-    columns = [
-        "Extruder", "Run Number", "Bidirectional Attempt ID", "Pairing Status",
-        "Start Date & Time", "End Date & Time",
-        "First Direction", "Second Direction", "First Block ID", "Second Block ID",
-        "First Start Source Page", "First Start Source Line",
-        "Logged Cycle First", "Logged Cycle Second", "Actual Logged Cycle",
-        "L-to-R Pushed Volume (mL)", "R-to-L Pushed Volume (mL)",
-        "Representative Achieved Volume (mL)",
-        "L-to-R Maximum Push Pressure (bar)", "R-to-L Maximum Push Pressure (bar)",
-        "Maximum Actual Pressure (bar)",
-        "L-to-R Average Speed (mL/min)", "R-to-L Average Speed (mL/min)",
-    ]
-    if directional.empty:
-        return pd.DataFrame(columns=columns)
-
-    output = []
-    for (extruder, run_number), group in directional.groupby(["Extruder", "Run Number"], sort=True):
-        data = group.sort_values(["Start Source Page", "Start Source Line", "Start Date & Time"], kind="stable").reset_index(drop=True)
-        enforce_ltr_first = (data["Direction"] == "L-to-R").any()
-        used, attempt_id = set(), 0
-
-        for i in range(len(data)):
-            if i in used:
-                continue
-            first = data.iloc[i]
-            if enforce_ltr_first and first["Direction"] != "L-to-R":
-                continue
-
-            candidates = []
-            for j in range(i + 1, min(i + 4, len(data))):
-                if j in used or data.iloc[j]["Direction"] == first["Direction"]:
-                    continue
-                second = data.iloc[j]
-                same_cycle = (
-                    pd.notna(first["Logged Cycle"]) and pd.notna(second["Logged Cycle"])
-                    and int(first["Logged Cycle"]) == int(second["Logged Cycle"])
-                )
-                candidates.append((0 if same_cycle else 1, j, second))
-            if not candidates:
-                continue
-
-            _, j, second = sorted(candidates, key=lambda item: (item[0], item[1]))[0]
-            used.update({i, j})
-            attempt_id += 1
-            blocks = {first["Direction"]: first, second["Direction"]: second}
-            ltr, rtl = blocks["L-to-R"], blocks["R-to-L"]
-            same_cycle = (
-                pd.notna(first["Logged Cycle"]) and pd.notna(second["Logged Cycle"])
-                and int(first["Logged Cycle"]) == int(second["Logged Cycle"])
-            )
-            actual_cycle = (
-                int(first["Logged Cycle"]) if pd.notna(first["Logged Cycle"])
-                else int(second["Logged Cycle"]) if pd.notna(second["Logged Cycle"]) else pd.NA
-            )
-            output.append({
-                "Extruder": int(extruder), "Run Number": int(run_number),
-                "Bidirectional Attempt ID": attempt_id,
-                "Pairing Status": "Same logged cycle" if same_cycle else "Nearest opposite block - review",
-                "Start Date & Time": min(first["Start Date & Time"], second["Start Date & Time"]),
-                "End Date & Time": max(first["End Date & Time"], second["End Date & Time"]),
-                "First Direction": first["Direction"], "Second Direction": second["Direction"],
-                "First Block ID": int(first["Directional Block ID"]), "Second Block ID": int(second["Directional Block ID"]),
-                "First Start Source Page": int(first["Start Source Page"]),
-                "First Start Source Line": int(first["Start Source Line"]),
-                "Logged Cycle First": first["Logged Cycle"], "Logged Cycle Second": second["Logged Cycle"],
-                "Actual Logged Cycle": actual_cycle,
-                "L-to-R Pushed Volume (mL)": ltr["Pushed Volume (mL)"],
-                "R-to-L Pushed Volume (mL)": rtl["Pushed Volume (mL)"],
-                "Representative Achieved Volume (mL)": _nan_safe_min(ltr["Pushed Volume (mL)"], rtl["Pushed Volume (mL)"]),
-                "L-to-R Maximum Push Pressure (bar)": ltr["Maximum Push Pressure (bar)"],
-                "R-to-L Maximum Push Pressure (bar)": rtl["Maximum Push Pressure (bar)"],
-                "Maximum Actual Pressure (bar)": _nan_safe_max(ltr["Maximum Push Pressure (bar)"], rtl["Maximum Push Pressure (bar)"]),
-                "L-to-R Average Speed (mL/min)": ltr["Average Actual Speed (mL/min)"],
-                "R-to-L Average Speed (mL/min)": rtl["Average Actual Speed (mL/min)"],
-            })
-    return pd.DataFrame(output, columns=columns)
+    return _pair_bidirectional_attempts_core(directional, enforce_ltr_first=True)
 
 
 def attach_premixing_plc_step_flags(paired_attempts, prepared_data):
@@ -1180,10 +1013,7 @@ def attach_premixing_plc_step_flags(paired_attempts, prepared_data):
         return result
 
     work = prepared_data.copy()
-    work["Normalized Step"] = (
-        work["Step Name"].fillna("").astype(str)
-        .str.replace(r"\s+", " ", regex=True).str.strip().str.casefold()
-    )
+    work["Normalized Step"] = work["Step Name"].fillna("").astype(str).str.replace(r"\s+", " ", regex=True).str.strip().str.casefold()
     work["Log Order Key"] = work["Source Page"].astype(int) * 100000 + work["Source Line"].astype(int)
 
     p_step40 = r"stop\s+accumulators.*premixing\s+pressure\s+reached|premixing\s+pressure\s+reached"
@@ -1196,7 +1026,6 @@ def attach_premixing_plc_step_flags(paired_attempts, prepared_data):
         if run_log.empty:
             continue
         log_keys = run_log["Log Order Key"].to_numpy()
-
         ordered_idx = attempt_group.sort_values(
             ["First Start Source Page", "First Start Source Line", "Bidirectional Attempt ID"], kind="stable"
         ).index.tolist()
@@ -1204,17 +1033,14 @@ def attach_premixing_plc_step_flags(paired_attempts, prepared_data):
         for pos, row_idx in enumerate(ordered_idx):
             start_key = int(result.loc[row_idx, "First Start Source Page"]) * 100000 + int(result.loc[row_idx, "First Start Source Line"])
             if pos + 1 < len(ordered_idx):
-                next_idx = ordered_idx[pos + 1]
-                end_key = int(result.loc[next_idx, "First Start Source Page"]) * 100000 + int(result.loc[next_idx, "First Start Source Line"])
+                nxt = ordered_idx[pos + 1]
+                end_key = int(result.loc[nxt, "First Start Source Page"]) * 100000 + int(result.loc[nxt, "First Start Source Line"])
             else:
                 end_key = int(log_keys[-1]) + 1
 
-            lo = bisect.bisect_left(log_keys, start_key)
-            hi = bisect.bisect_left(log_keys, end_key)
-            window_steps = run_log.iloc[lo:hi]["Normalized Step"]
+            window_steps = run_log.iloc[bisect.bisect_left(log_keys, start_key):bisect.bisect_left(log_keys, end_key)]["Normalized Step"]
             if window_steps.empty:
                 continue
-
             result.loc[row_idx, "Step 40 Logged"] = bool(window_steps.str.contains(p_step40, regex=True).any())
             result.loc[row_idx, "Step 70 Logged"] = bool(window_steps.str.contains(p_step70, regex=True).any())
             result.loc[row_idx, "Step 100 Logged"] = bool(window_steps.str.contains(p_step100, regex=True).any())
@@ -1232,14 +1058,7 @@ def reverse_predict_premixing_volume_step_updated(
     initial_pressure_bar=None,
     max_pressure_bar=PREMIXING_MAX_PRESSURE_BAR,
 ):
-    """Appendix E (028500-SDS-06) exact PLC state-machine volume & pressure prediction.
-
-    Step 0:  Actual set volume = dV, Actual set pressure = dP, CurrentCycle = 1
-    Step 30: L-to-R target displacement = 1 * Actual set volume
-    Step 60: R-to-L target displacement = 2 * Actual set volume
-    Step 90: Both positions reached -> Step 110 (Volume += dV, Cycle = 1)
-             Else                   -> Step 100 (Cycle += 1; if > RepeatCycle: Pressure += dP, Cycle = 1)
-    """
+    """Appendix E (028500-SDS-06) PLC state-machine volume & pressure reconstruction."""
     if paired_attempts.empty:
         return pd.DataFrame()
 
@@ -1247,12 +1066,12 @@ def reverse_predict_premixing_volume_step_updated(
     output = []
 
     for (extruder, run_number), attempts in paired_attempts.groupby(["Extruder", "Run Number"], sort=True):
-        run_profile = profiles_by_run.get((int(extruder), int(run_number)))
-        run_vol_step = float(run_profile["volume_step_ml"] if run_profile else step_volume_ml)
-        run_press_step = float(run_profile["pressure_step_bar"] if run_profile else pressure_step_bar)
-        run_repeats = int(run_profile["repeat_cycles"] if run_profile else repeat_cycles)
-        run_init_press = run_profile.get("initial_pressure_bar") if run_profile else initial_pressure_bar
-        run_max_press = float((run_profile.get("max_pressure_bar") if run_profile else max_pressure_bar) or PREMIXING_MAX_PRESSURE_BAR)
+        prof = profiles_by_run.get((int(extruder), int(run_number)))
+        run_vol_step = float(prof["volume_step_ml"] if prof else step_volume_ml)
+        run_press_step = float(prof["pressure_step_bar"] if prof else pressure_step_bar)
+        run_repeats = int(prof["repeat_cycles"] if prof else repeat_cycles)
+        run_init_press = prof.get("initial_pressure_bar") if prof else initial_pressure_bar
+        run_max_press = float((prof.get("max_pressure_bar") if prof else max_pressure_bar) or PREMIXING_MAX_PRESSURE_BAR)
         if run_vol_step <= 0 or run_press_step <= 0 or run_repeats < 1:
             raise ValueError(f"Invalid Premixing recipe parameters for Extruder {extruder} Run {run_number}.")
 
@@ -1276,8 +1095,8 @@ def reverse_predict_premixing_volume_step_updated(
         volume_step_number = 1
         volume_step_size = round(run_vol_step, 4)
         current_pressure_step = float(run_init_press) if run_init_press is not None else float(run_press_step)
-
         prev_state = None
+
         for idx in range(len(ordered)):
             row = ordered.iloc[idx]
             attempt_number = idx + 1
@@ -1286,35 +1105,25 @@ def reverse_predict_premixing_volume_step_updated(
             actual_ltr = pd.to_numeric(row["L-to-R Pushed Volume (mL)"], errors="coerce")
             actual_rtl = pd.to_numeric(row["R-to-L Pushed Volume (mL)"], errors="coerce")
 
-            step40 = bool(row.get("Step 40 Logged", False))
-            step70 = bool(row.get("Step 70 Logged", False))
-            step100 = bool(row.get("Step 100 Logged", False))
-            step110 = bool(row.get("Step 110 Logged", False))
-
+            step40, step70 = bool(row.get("Step 40 Logged", False)), bool(row.get("Step 70 Logged", False))
+            step100, step110 = bool(row.get("Step 100 Logged", False)), bool(row.get("Step 110 Logged", False))
             pressure_stepped_up, volume_stepped_up = False, False
             previous_cycle = prev_state["cycle"] if prev_state else None
             decision_source = "Initial (Step 0)"
 
             if attempt_number == 1:
-                rule = (
-                    f"Step 0: Actual set volume = {volume_step_size:g} mL, "
-                    f"Actual set pressure = {current_pressure_step:g} bar, Cycle = {cycle_base}"
-                )
+                rule = f"Step 0: Actual set volume = {volume_step_size:g} mL, Actual set pressure = {current_pressure_step:g} bar, Cycle = {cycle_base}"
             else:
-                prev_v = prev_state["volume_step_size"]
-                prev_p = prev_state["pressure_step"]
-                prev_ltr = prev_state["ltr_vol"]
-                prev_rtl = prev_state["rtl_vol"]
-                prev_max_p = prev_state["max_pressure"]
-                prev_step40, prev_step70 = prev_state["step40"], prev_state["step70"]
-                prev_step100, prev_step110 = prev_state["step100"], prev_state["step110"]
-                prev_pressure_stopped = prev_step40 or prev_step70
+                prev_v, prev_p = prev_state["volume_step_size"], prev_state["pressure_step"]
+                prev_ltr, prev_rtl, prev_max_p = prev_state["ltr_vol"], prev_state["rtl_vol"], prev_state["max_pressure"]
+                prev_s40, prev_s70 = prev_state["step40"], prev_state["step70"]
+                prev_s100, prev_s110 = prev_state["step100"], prev_state["step110"]
 
                 cycle_incremented = current_cycle is not None and previous_cycle is not None and current_cycle > previous_cycle
                 cycle_reset = current_cycle is not None and previous_cycle is not None and current_cycle == cycle_base and previous_cycle >= cycle_base
 
                 # Priority 1: Explicit Step 110 logged -> Volume += dV
-                if prev_step110 and not prev_step100:
+                if prev_s110 and not prev_s100:
                     volume_step_number += 1
                     volume_step_size = round(volume_step_number * run_vol_step, 4)
                     volume_stepped_up = True
@@ -1322,11 +1131,8 @@ def reverse_predict_premixing_volume_step_updated(
                     rule = f"Step 110 logged: Volume +{run_vol_step:g} mL -> {volume_step_size:g} mL; pressure unchanged ({current_pressure_step:g} bar)"
 
                 # Priority 2: Explicit Step 100 or Step 40/70 pressure-stop logged
-                elif prev_step100 or prev_pressure_stopped:
-                    stop_tag = (
-                        "Step 100" if prev_step100
-                        else ("Step 40/70" if (prev_step40 and prev_step70) else ("Step 40" if prev_step40 else "Step 70"))
-                    )
+                elif prev_s100 or prev_s40 or prev_s70:
+                    stop_tag = "Step 100" if prev_s100 else ("Step 40/70" if (prev_s40 and prev_s70) else ("Step 40" if prev_s40 else "Step 70"))
                     decision_source = f"PLC {stop_tag}"
                     if cycle_incremented:
                         rule = f"{stop_tag} logged (Repeat): Cycle {previous_cycle} -> {current_cycle}; volume and pressure unchanged"
@@ -1340,18 +1146,18 @@ def reverse_predict_premixing_volume_step_updated(
                 # Priority 3: Telemetry fallback when fast PLC steps were not sampled
                 else:
                     decision_source = "Cycle/Telemetry Fallback"
-                    expected_prev_ltr, expected_prev_rtl = prev_v, 2.0 * prev_v
-                    ltr_reached = pd.notna(prev_ltr) and prev_ltr >= (expected_prev_ltr - vol_tol_ltr)
+                    expected_prev_rtl = 2.0 * prev_v
+                    ltr_reached = pd.notna(prev_ltr) and prev_ltr >= (prev_v - vol_tol_ltr)
                     rtl_reached = pd.notna(prev_rtl) and prev_rtl >= (expected_prev_rtl - vol_tol_rtl)
                     prev_positions_reached = (
                         bool(ltr_reached and rtl_reached) if (pd.notna(prev_ltr) and pd.notna(prev_rtl))
                         else (bool(rtl_reached) if pd.notna(prev_rtl) else None)
                     )
                     prev_hit_pressure = pd.notna(prev_max_p) and prev_max_p >= (prev_p - press_hit_tol)
-                    curr_exceeds_pressure_cap = pd.notna(actual_pressure) and prev_p < run_max_press and actual_pressure > (prev_p + press_overshoot_tol)
-                    curr_exceeds_old_volume = (
-                        (pd.notna(actual_ltr) and actual_ltr > (expected_prev_ltr + vol_tol_ltr))
-                        or (pd.notna(actual_rtl) and actual_rtl > (expected_prev_rtl + vol_tol_rtl))
+                    curr_exceeds_pressure = pd.notna(actual_pressure) and prev_p < run_max_press and actual_pressure > (prev_p + press_overshoot_tol)
+                    curr_exceeds_old_vol = (
+                        (pd.notna(actual_rtl) and actual_rtl > (expected_prev_rtl + vol_tol_rtl))
+                        or (pd.notna(actual_ltr) and actual_ltr > (expected_prev_rtl + vol_tol_rtl))
                     )
 
                     if cycle_incremented:
@@ -1362,18 +1168,18 @@ def reverse_predict_premixing_volume_step_updated(
                         volume_stepped_up = True
                         rule = f"Step 110 (Volume +{run_vol_step:g} mL -> {volume_step_size:g} mL): Cycle {previous_cycle} -> {current_cycle} before repeat limit ({repeat_limit})"
                     elif cycle_reset and previous_cycle >= repeat_limit:
-                        if curr_exceeds_pressure_cap and not curr_exceeds_old_volume:
-                            take_step_100_else, reason = True, f"next pressure {actual_pressure:.1f} bar > prior {prev_p:g} bar"
-                        elif curr_exceeds_old_volume and not curr_exceeds_pressure_cap:
-                            take_step_100_else, reason = False, f"next stroke exceeded prior 1xV/2xV ({expected_prev_ltr:g}/{expected_prev_rtl:g} mL)"
+                        if curr_exceeds_pressure and not curr_exceeds_old_vol:
+                            take_100_else, reason = True, f"next pressure {actual_pressure:.1f} bar > prior {prev_p:g} bar"
+                        elif curr_exceeds_old_vol and not curr_exceeds_pressure:
+                            take_100_else, reason = False, f"next stroke exceeded prior 2xV ({expected_prev_rtl:g} mL)"
                         elif prev_positions_reached is True:
-                            take_step_100_else, reason = False, f"prior L-to-R ({prev_ltr:.1f} mL) & R-to-L ({prev_rtl:.1f} mL) reached 1xV/2xV"
+                            take_100_else, reason = False, f"prior strokes reached target (R-to-L {prev_rtl:.1f} vs 2xV {expected_prev_rtl:g} mL)"
                         elif not prev_hit_pressure and pd.notna(prev_max_p):
-                            take_step_100_else, reason = False, f"prior pressure ({prev_max_p:.1f} bar) below setpoint ({prev_p:g} bar)"
+                            take_100_else, reason = False, f"prior pressure ({prev_max_p:.1f} bar) below setpoint ({prev_p:g} bar)"
                         else:
-                            take_step_100_else, reason = True, f"prior positions not reached at repeat limit ({repeat_limit})"
+                            take_100_else, reason = True, f"prior positions not reached at repeat limit ({repeat_limit})"
 
-                        if take_step_100_else:
+                        if take_100_else:
                             current_pressure_step = min(round(current_pressure_step + run_press_step, 4), run_max_press)
                             pressure_stepped_up = True
                             rule = f"Step 100 ELSE (Pressure +{run_press_step:g} bar -> {current_pressure_step:g} bar): {reason}"
@@ -1383,24 +1189,23 @@ def reverse_predict_premixing_volume_step_updated(
                             volume_stepped_up = True
                             rule = f"Step 110 (Volume +{run_vol_step:g} mL -> {volume_step_size:g} mL): {reason}"
                     else:
-                        if curr_exceeds_pressure_cap and not curr_exceeds_old_volume:
+                        if curr_exceeds_pressure and not curr_exceeds_old_vol:
                             current_pressure_step = min(round(current_pressure_step + run_press_step, 4), run_max_press)
                             pressure_stepped_up = True
                             rule = "Step 100 ELSE (Fallback - pressure exceeded prior setpoint)"
-                        elif prev_positions_reached is True or curr_exceeds_old_volume:
+                        elif prev_positions_reached is True or curr_exceeds_old_vol:
                             volume_step_number += 1
                             volume_step_size = round(volume_step_number * run_vol_step, 4)
                             volume_stepped_up = True
-                            rule = "Step 110 (Fallback - prior 1xV/2xV reached)"
+                            rule = "Step 110 (Fallback - prior 2xV reached)"
                         else:
                             rule = "Same volume and pressure step (cycle sequence review)"
 
-            expected_ltr = round(volume_step_size, 4)
-            expected_rtl = round(2.0 * volume_step_size, 4)
+            expected_ltr, expected_rtl = round(volume_step_size, 4), round(2.0 * volume_step_size, 4)
             ltr_diff = actual_ltr - expected_ltr if pd.notna(actual_ltr) else np.nan
             rtl_diff = actual_rtl - expected_rtl if pd.notna(actual_rtl) else np.nan
             measured_set_vol = round(float(actual_rtl) / 2.0, 2) if pd.notna(actual_rtl) else (round(float(actual_ltr), 2) if pd.notna(actual_ltr) else np.nan)
-            curr_positions_reached = (
+            curr_pos_reached = (
                 "No (Step 40/70)" if (step40 or step70)
                 else "Yes (Step 110)" if step110
                 else "Yes" if (pd.notna(actual_ltr) and pd.notna(actual_rtl) and actual_ltr >= expected_ltr - vol_tol_ltr and actual_rtl >= expected_rtl - vol_tol_rtl)
@@ -1427,9 +1232,8 @@ def reverse_predict_premixing_volume_step_updated(
                 "Actual Left Volume (mL)": actual_ltr, "Left Volume Difference (mL)": ltr_diff,
                 "Expected R-to-L Volume (2xV, mL)": expected_rtl,
                 "Actual R-to-L Volume (mL)": actual_rtl, "R-to-L Volume Difference (mL)": rtl_diff,
-                "Positions Left + Right Reached": curr_positions_reached,
+                "Positions Left + Right Reached": curr_pos_reached,
             })
-
             prev_state = {
                 "cycle": current_cycle, "volume_step_size": volume_step_size,
                 "pressure_step": current_pressure_step, "ltr_vol": actual_ltr,
@@ -1448,11 +1252,8 @@ def build_premixing_volume_step_summary(prediction):
     ]
     if prediction.empty:
         return pd.DataFrame(columns=columns)
-
     rows = []
-    for (extruder, run_number, volume_step), group in prediction.groupby(
-        ["Extruder", "Run Number", "Volume step size (mL)"], sort=True
-    ):
+    for (extruder, run_number, volume_step), group in prediction.groupby(["Extruder", "Run Number", "Volume step size (mL)"], sort=True):
         rows.append({
             "Extruder": int(extruder), "Run Number": int(run_number),
             "Volume Step (mL)": float(volume_step), "Attempts": len(group),
@@ -1462,9 +1263,7 @@ def build_premixing_volume_step_summary(prediction):
             "First Attempt": group["Start Date & Time"].min(),
             "Last Attempt": group["End Date & Time"].max(),
         })
-    return pd.DataFrame(rows, columns=columns).sort_values(
-        ["Extruder", "Run Number", "Volume Step (mL)"]
-    ).reset_index(drop=True)
+    return pd.DataFrame(rows, columns=columns).sort_values(["Extruder", "Run Number", "Volume Step (mL)"]).reset_index(drop=True)
 
 
 # =============================================================================
@@ -1524,47 +1323,34 @@ def build_premixing_attempt_comparison(present_pred, updated_pred):
                 candidates.append((0 if overlaps else 1, start_diff, end_diff, 0 if same_cycle else 1, u_idx, p_idx))
 
         candidates.sort()
-        used_u, used_p, aligned_pairs = set(), set(), []
+        used_u, used_p, aligned = set(), set(), []
         for _, _, _, _, u_idx, p_idx in candidates:
             if u_idx in used_u or p_idx in used_p:
                 continue
             used_u.add(u_idx)
             used_p.add(p_idx)
-            aligned_pairs.append((p_df.iloc[p_idx], u_df.iloc[u_idx]))
-
-        for p_idx in range(len(p_df)):
-            if p_idx not in used_p:
-                aligned_pairs.append((p_df.iloc[p_idx], None))
-        for u_idx in range(len(u_df)):
-            if u_idx not in used_u:
-                aligned_pairs.append((None, u_df.iloc[u_idx]))
+            aligned.append((p_df.iloc[p_idx], u_df.iloc[u_idx]))
+        aligned.extend((p_df.iloc[i], None) for i in range(len(p_df)) if i not in used_p)
+        aligned.extend((None, u_df.iloc[i]) for i in range(len(u_df)) if i not in used_u)
 
         run_rows = []
-        for p_row, u_row in aligned_pairs:
+        for p_row, u_row in aligned:
             p_vol = p_row["Volume step size (mL)"] if p_row is not None else np.nan
             u_vol = u_row["Volume step size (mL)"] if u_row is not None else np.nan
-            p_press = p_row["Pressure Step (bar)"] if p_row is not None else np.nan
-            u_press = u_row["Pressure Step (bar)"] if u_row is not None else np.nan
+            p_pr = p_row["Pressure Step (bar)"] if p_row is not None else np.nan
+            u_pr = u_row["Pressure Step (bar)"] if u_row is not None else np.nan
 
             if p_row is None:
                 diff_type = "Updated Only"
             elif u_row is None:
                 diff_type = "Present Only"
             else:
-                v_diff, p_diff = _values_differ(p_vol, u_vol), _values_differ(p_press, u_press)
-                diff_type = (
-                    "Volume & Pressure Diff" if (v_diff and p_diff)
-                    else "Volume Diff" if v_diff
-                    else "Pressure Diff" if p_diff
-                    else "Match"
-                )
+                v_diff, p_diff = _values_differ(p_vol, u_vol), _values_differ(p_pr, u_pr)
+                diff_type = "Volume & Pressure Diff" if (v_diff and p_diff) else "Volume Diff" if v_diff else "Pressure Diff" if p_diff else "Match"
 
             run_rows.append({
                 "Extruder": extruder, "Run Number": run_number,
-                "Start Date & Time": (
-                    u_row["Start Date & Time"] if u_row is not None and pd.notna(u_row["Start Date & Time"])
-                    else (p_row["Start Date & Time"] if p_row is not None else pd.NaT)
-                ),
+                "Start Date & Time": u_row["Start Date & Time"] if u_row is not None and pd.notna(u_row["Start Date & Time"]) else (p_row["Start Date & Time"] if p_row is not None else pd.NaT),
                 "Difference Type": diff_type,
                 "Logged Cycle (Present)": p_row["Actual Logged Cycle"] if p_row is not None else pd.NA,
                 "Logged Cycle (Updated)": u_row["Actual Logged Cycle"] if u_row is not None else pd.NA,
@@ -1572,8 +1358,8 @@ def build_premixing_attempt_comparison(present_pred, updated_pred):
                 "Attempt # (Updated)": int(u_row["Attempt Number"]) if u_row is not None else pd.NA,
                 "Volume Step (Present, mL)": p_vol, "Volume Step (Updated, mL)": u_vol,
                 "Volume Diff (mL)": round(float(u_vol) - float(p_vol), 4) if pd.notna(u_vol) and pd.notna(p_vol) else np.nan,
-                "Pressure Step (Present, bar)": p_press, "Pressure Step (Updated, bar)": u_press,
-                "Pressure Diff (bar)": round(float(u_press) - float(p_press), 4) if pd.notna(u_press) and pd.notna(p_press) else np.nan,
+                "Pressure Step (Present, bar)": p_pr, "Pressure Step (Updated, bar)": u_pr,
+                "Pressure Diff (bar)": round(float(u_pr) - float(p_pr), 4) if pd.notna(u_pr) and pd.notna(p_pr) else np.nan,
                 "Actual Max Pressure (bar)": u_row["Actual Maximum Pressure (bar)"] if u_row is not None else p_row["Actual Maximum Pressure (bar)"],
                 "L-to-R Vol (Updated, mL)": u_row["L-to-R Pushed Volume (mL)"] if u_row is not None else np.nan,
                 "R-to-L Vol (Updated, mL)": u_row["R-to-L Pushed Volume (mL)"] if u_row is not None else np.nan,
@@ -1582,12 +1368,9 @@ def build_premixing_attempt_comparison(present_pred, updated_pred):
                 "Rule (Updated)": u_row["Volume Step Rule"] if u_row is not None else "",
             })
 
-        run_frame = pd.DataFrame(run_rows, columns=columns)
-        if not run_frame.empty:
-            rows.append(run_frame.sort_values(
-                ["Start Date & Time", "Attempt # (Updated)", "Attempt # (Present)"],
-                kind="stable", na_position="last",
-            ))
+        rf = pd.DataFrame(run_rows, columns=columns)
+        if not rf.empty:
+            rows.append(rf.sort_values(["Start Date & Time", "Attempt # (Updated)", "Attempt # (Present)"], kind="stable", na_position="last"))
 
     return pd.concat(rows, ignore_index=True) if rows else pd.DataFrame(columns=columns)
 
@@ -1605,19 +1388,13 @@ def build_premixing_summary_comparison(present_summary, updated_summary):
     if pres_empty and upd_empty:
         return pd.DataFrame(columns=columns)
 
-    base_cols = [
-        "Extruder", "Run Number", "Volume Step (mL)", "Attempts",
-        "Pressure Step (bar)", "Max Loadcell Left (bar)", "Max Loadcell Right (bar)",
-    ]
-    left = present_summary[base_cols].copy() if not pres_empty else pd.DataFrame(columns=base_cols)
-    right = updated_summary[base_cols].copy() if not upd_empty else pd.DataFrame(columns=base_cols)
+    base = ["Extruder", "Run Number", "Volume Step (mL)", "Attempts", "Pressure Step (bar)", "Max Loadcell Left (bar)", "Max Loadcell Right (bar)"]
+    left = present_summary[base].copy() if not pres_empty else pd.DataFrame(columns=base)
+    right = updated_summary[base].copy() if not upd_empty else pd.DataFrame(columns=base)
     left["Volume Step (mL)"] = pd.to_numeric(left["Volume Step (mL)"], errors="coerce").round(4)
     right["Volume Step (mL)"] = pd.to_numeric(right["Volume Step (mL)"], errors="coerce").round(4)
 
-    merged = pd.merge(
-        left, right, on=["Extruder", "Run Number", "Volume Step (mL)"],
-        how="outer", suffixes=(" (Present)", " (Updated)"),
-    ).sort_values(["Extruder", "Run Number", "Volume Step (mL)"]).reset_index(drop=True)
+    merged = pd.merge(left, right, on=["Extruder", "Run Number", "Volume Step (mL)"], how="outer", suffixes=(" (Present)", " (Updated)")).sort_values(["Extruder", "Run Number", "Volume Step (mL)"]).reset_index(drop=True)
 
     diff_types = []
     for _, row in merged.iterrows():
@@ -1628,21 +1405,13 @@ def build_premixing_summary_comparison(present_summary, updated_summary):
         elif pd.isna(u_att):
             diff_types.append("Present Only")
         else:
-            att_diff, pr_diff = _values_differ(p_att, u_att), _values_differ(p_pr, u_pr)
-            diff_types.append(
-                "Attempts & Pressure Diff" if (att_diff and pr_diff)
-                else "Attempts Diff" if att_diff
-                else "Pressure Diff" if pr_diff
-                else "Match"
-            )
+            ad, pd_ = _values_differ(p_att, u_att), _values_differ(p_pr, u_pr)
+            diff_types.append("Attempts & Pressure Diff" if (ad and pd_) else "Attempts Diff" if ad else "Pressure Diff" if pd_ else "Match")
 
     return pd.DataFrame({
-        "Extruder": merged["Extruder"].astype(int),
-        "Run Number": merged["Run Number"].astype(int),
-        "Volume Step (mL)": merged["Volume Step (mL)"],
-        "Difference Type": diff_types,
-        "Attempts (Present)": merged["Attempts (Present)"],
-        "Attempts (Updated)": merged["Attempts (Updated)"],
+        "Extruder": merged["Extruder"].astype(int), "Run Number": merged["Run Number"].astype(int),
+        "Volume Step (mL)": merged["Volume Step (mL)"], "Difference Type": diff_types,
+        "Attempts (Present)": merged["Attempts (Present)"], "Attempts (Updated)": merged["Attempts (Updated)"],
         "Attempts Diff": merged["Attempts (Updated)"] - merged["Attempts (Present)"],
         "Pressure Step (Present, bar)": merged["Pressure Step (bar) (Present)"],
         "Pressure Step (Updated, bar)": merged["Pressure Step (bar) (Updated)"],
@@ -1654,74 +1423,33 @@ def build_premixing_summary_comparison(present_summary, updated_summary):
     }, columns=columns)
 
 
-def style_premixing_attempt_comparison(df):
-    clean = df.reset_index(drop=True)
-    vol_cols = {"Volume Step (Present, mL)", "Volume Step (Updated, mL)", "Volume Diff (mL)"}
-    press_cols = {"Pressure Step (Present, bar)", "Pressure Step (Updated, bar)", "Pressure Diff (bar)"}
+def style_premixing_comparison(df, primary_cols, secondary_cols, primary_kw, fmt):
+    clean = df.reset_index(drop=True).copy()
+    for col in fmt:
+        if col in clean.columns:
+            clean[col] = pd.to_numeric(clean[col], errors="coerce")
 
     def highlight_row(row):
-        diff_type = str(row.get("Difference Type", "Match"))
+        dt = str(row.get("Difference Type", "Match"))
         styles = [""] * len(row)
-        for idx, col in enumerate(row.index):
-            if diff_type in {"Present Only", "Updated Only"}:
-                styles[idx] = "background-color: #CFE2FF; color: #084298; font-weight: 600;"
-            elif diff_type == "Match" and col == "Difference Type":
-                styles[idx] = "background-color: #D1E7DD; color: #0F5132; font-weight: 600;"
-            elif diff_type != "Match":
-                if "Volume" in diff_type and col in vol_cols:
-                    styles[idx] = "background-color: #FFF3CD; color: #664D03; font-weight: 700;"
-                elif "Pressure" in diff_type and col in press_cols:
-                    styles[idx] = "background-color: #F8D7DA; color: #842029; font-weight: 700;"
+        for i, col in enumerate(row.index):
+            if dt in {"Present Only", "Updated Only"}:
+                styles[i] = "background-color: #CFE2FF; color: #084298; font-weight: 600;"
+            elif dt == "Match" and col == "Difference Type":
+                styles[i] = "background-color: #D1E7DD; color: #0F5132; font-weight: 600;"
+            elif dt != "Match":
+                if primary_kw in dt and col in primary_cols:
+                    styles[i] = "background-color: #FFF3CD; color: #664D03; font-weight: 700;"
+                elif "Pressure" in dt and col in secondary_cols:
+                    styles[i] = "background-color: #F8D7DA; color: #842029; font-weight: 700;"
                 elif col == "Difference Type":
-                    styles[idx] = (
-                        "background-color: #F5C2C7; color: #58151C; font-weight: 700;"
-                        if ("Volume" in diff_type and "Pressure" in diff_type)
-                        else "background-color: #FFF3CD; color: #664D03; font-weight: 700;"
-                        if "Volume" in diff_type
+                    styles[i] = (
+                        "background-color: #F5C2C7; color: #58151C; font-weight: 700;" if (primary_kw in dt and "Pressure" in dt)
+                        else "background-color: #FFF3CD; color: #664D03; font-weight: 700;" if primary_kw in dt
                         else "background-color: #F8D7DA; color: #842029; font-weight: 700;"
                     )
         return styles
 
-    fmt = {
-        "Volume Step (Present, mL)": "{:.2f}", "Volume Step (Updated, mL)": "{:.2f}",
-        "Volume Diff (mL)": "{:+.2f}", "Pressure Step (Present, bar)": "{:.1f}",
-        "Pressure Step (Updated, bar)": "{:.1f}", "Pressure Diff (bar)": "{:+.1f}",
-        "Actual Max Pressure (bar)": "{:.2f}", "L-to-R Vol (Updated, mL)": "{:.2f}",
-        "R-to-L Vol (Updated, mL)": "{:.2f}",
-    }
-    return clean.style.apply(highlight_row, axis=1).format(fmt, na_rep="—")
-
-
-def style_premixing_summary_comparison(df):
-    clean = df.reset_index(drop=True)
-    att_cols = {"Attempts (Present)", "Attempts (Updated)", "Attempts Diff"}
-    press_cols = {"Pressure Step (Present, bar)", "Pressure Step (Updated, bar)", "Pressure Step Diff (bar)"}
-
-    def highlight_row(row):
-        diff_type = str(row.get("Difference Type", "Match"))
-        styles = [""] * len(row)
-        for idx, col in enumerate(row.index):
-            if diff_type in {"Present Only", "Updated Only"}:
-                styles[idx] = "background-color: #CFE2FF; color: #084298; font-weight: 600;"
-            elif diff_type == "Match" and col == "Difference Type":
-                styles[idx] = "background-color: #D1E7DD; color: #0F5132; font-weight: 600;"
-            elif diff_type != "Match":
-                if "Attempts" in diff_type and col in att_cols:
-                    styles[idx] = "background-color: #FFF3CD; color: #664D03; font-weight: 700;"
-                elif "Pressure" in diff_type and col in press_cols:
-                    styles[idx] = "background-color: #F8D7DA; color: #842029; font-weight: 700;"
-                elif col == "Difference Type":
-                    styles[idx] = "background-color: #F8D7DA; color: #842029; font-weight: 700;"
-        return styles
-
-    fmt = {
-        "Volume Step (mL)": "{:.2f}", "Attempts (Present)": "{:.0f}",
-        "Attempts (Updated)": "{:.0f}", "Attempts Diff": "{:+.0f}",
-        "Pressure Step (Present, bar)": "{:.1f}", "Pressure Step (Updated, bar)": "{:.1f}",
-        "Pressure Step Diff (bar)": "{:+.1f}",
-        "Max Loadcell Left (Present, bar)": "{:.2f}", "Max Loadcell Left (Updated, bar)": "{:.2f}",
-        "Max Loadcell Right (Present, bar)": "{:.2f}", "Max Loadcell Right (Updated, bar)": "{:.2f}",
-    }
     return clean.style.apply(highlight_row, axis=1).format(fmt, na_rep="—")
 
 
@@ -1732,79 +1460,58 @@ def create_premixing_volume_step_plot(
     pressure_step_bar=PREMIXING_PRESSURE_STEP_BAR,
     title_suffix="PRE-MIXING",
 ):
-    data = summary[
-        summary["Extruder"].eq(extruder) & summary["Run Number"].eq(run_number)
-    ].sort_values("Volume Step (mL)").copy()
+    data = summary[summary["Extruder"].eq(extruder) & summary["Run Number"].eq(run_number)].sort_values("Volume Step (mL)").copy()
     figure = go.Figure()
 
     date_details = data[["First Attempt", "Last Attempt"]].copy()
-    for column in date_details.columns:
-        date_details[column] = pd.to_datetime(date_details[column], errors="coerce").dt.strftime("%d-%m-%Y %H:%M:%S")
+    for col in date_details.columns:
+        date_details[col] = pd.to_datetime(date_details[col], errors="coerce").dt.strftime("%d-%m-%Y %H:%M:%S")
 
     figure.add_trace(go.Bar(
         x=data["Volume Step (mL)"], y=data["Attempts"], name="Attempts", yaxis="y2",
         width=float(step_volume_ml) * 0.62,
         marker={"color": "rgba(181, 211, 143, 0.55)", "line": {"color": "rgba(123, 158, 83, 0.85)", "width": 1}},
         customdata=date_details.to_numpy(),
-        hovertemplate=(
-            "<b>Attempts</b><br>Volume step: %{x:.1f} mL<br>Number of attempts: %{y:.0f}<br>"
-            "First attempt: %{customdata[0]}<br>Last attempt: %{customdata[1]}<extra></extra>"
-        ),
+        hovertemplate="<b>Attempts</b><br>Volume step: %{x:.1f} mL<br>Number of attempts: %{y:.0f}<br>First: %{customdata[0]}<br>Last: %{customdata[1]}<extra></extra>",
     ))
 
     if pressure_mode == "Pressure Step":
         figure.add_trace(go.Scatter(
-            x=data["Volume Step (mL)"], y=data["Pressure Step (bar)"],
-            mode="lines+markers", name="Pressure Step (bar)",
-            line={"color": "#7030A0", "width": 4, "shape": "hv"},
+            x=data["Volume Step (mL)"], y=data["Pressure Step (bar)"], mode="lines+markers",
+            name="Pressure Step (bar)", line={"color": "#7030A0", "width": 4, "shape": "hv"},
             marker={"size": 9, "color": "#7030A0", "symbol": "square"},
             hovertemplate="<b>Pressure Step</b><br>Volume step: %{x:.1f} mL<br>Recipe pressure step: %{y:.0f} bar<extra></extra>",
         ))
     else:
-        figure.add_trace(go.Scatter(
-            x=data["Volume Step (mL)"], y=data["Max Loadcell Left (bar)"],
-            mode="lines+markers", name="Max Loadcell Left (bar)",
-            line={"color": "#0057B8", "width": 4, "shape": "hv"},
-            marker={"size": 9, "color": "#0057B8", "symbol": "circle"},
-            hovertemplate="<b>Max Loadcell Left</b><br>Volume step: %{x:.1f} mL<br>Maximum pressure: %{y:.2f} bar<extra></extra>",
-        ))
-        figure.add_trace(go.Scatter(
-            x=data["Volume Step (mL)"], y=data["Max Loadcell Right (bar)"],
-            mode="lines+markers", name="Max Loadcell Right (bar)",
-            line={"color": "#D62728", "width": 4, "shape": "hv"},
-            marker={"size": 9, "color": "#D62728", "symbol": "diamond"},
-            hovertemplate="<b>Max Loadcell Right</b><br>Volume step: %{x:.1f} mL<br>Maximum pressure: %{y:.2f} bar<extra></extra>",
-        ))
+        for col, name, color, sym in [
+            ("Max Loadcell Left (bar)", "Max Loadcell Left (bar)", "#0057B8", "circle"),
+            ("Max Loadcell Right (bar)", "Max Loadcell Right (bar)", "#D62728", "diamond"),
+        ]:
+            figure.add_trace(go.Scatter(
+                x=data["Volume Step (mL)"], y=data[col], mode="lines+markers", name=name,
+                line={"color": color, "width": 4, "shape": "hv"}, marker={"size": 9, "color": color, "symbol": sym},
+                hovertemplate=f"<b>{name}</b><br>Volume step: %{{x:.1f}} mL<br>Maximum pressure: %{{y:.2f}} bar<extra></extra>",
+            ))
 
-    attempts_max_val = data["Attempts"].max(skipna=True) if not data.empty else 1
-    max_attempts = int(attempts_max_val) if pd.notna(attempts_max_val) else 1
-    vol_max_val = data["Volume Step (mL)"].max(skipna=True) if not data.empty else 0.0
-    max_volume_step = float(vol_max_val) if pd.notna(vol_max_val) else 0.0
-    x_max = max(float(step_volume_ml) * 12, max_volume_step + float(step_volume_ml))
-
-    if not data.empty:
-        pressure_max_val = (
-            data["Pressure Step (bar)"].max(skipna=True) if pressure_mode == "Pressure Step"
-            else data[["Max Loadcell Left (bar)", "Max Loadcell Right (bar)"]].max().max()
-        )
-    else:
-        pressure_max_val = 200.0
-    y_max = max(200.0, float(pressure_max_val) * 1.1) if pd.notna(pressure_max_val) else 200.0
+    att_max = data["Attempts"].max(skipna=True) if not data.empty else 1
+    max_attempts = int(att_max) if pd.notna(att_max) else 1
+    vol_max = data["Volume Step (mL)"].max(skipna=True) if not data.empty else 0.0
+    x_max = max(float(step_volume_ml) * 12, (float(vol_max) if pd.notna(vol_max) else 0.0) + float(step_volume_ml))
+    p_max = (
+        (data["Pressure Step (bar)"].max(skipna=True) if pressure_mode == "Pressure Step" else data[["Max Loadcell Left (bar)", "Max Loadcell Right (bar)"]].max().max())
+        if not data.empty else 200.0
+    )
+    y_max = max(200.0, float(p_max) * 1.1) if pd.notna(p_max) else 200.0
 
     figure.update_layout(
-        title={
-            "text": f"{batch_number} | EXTRUDER-{int(extruder)} | RUN {int(run_number)} {title_suffix}",
-            "x": 0.5, "xanchor": "center", "y": 0.97, "yanchor": "top",
-            "font": {"family": "Times New Roman", "size": 12, "color": "#000000"},
-        },
+        title={"text": f"{batch_number} | EXTRUDER-{int(extruder)} | RUN {int(run_number)} {title_suffix}", "x": 0.5, "xanchor": "center", "y": 0.97, "yanchor": "top", "font": {"family": "Times New Roman", "size": 12, "color": "#000000"}},
         font={"family": "Times New Roman", "size": 12, "color": "#000000"},
-        xaxis={"title": {"text": "<b>VOLUME STEP (mL)</b>", "standoff": 18}, "range": [0, x_max], "dtick": float(step_volume_ml), "showgrid": True, "gridcolor": "#C7C7C7", "gridwidth": 1},
-        yaxis={"title": {"text": "<b>PRESSURE (bar)</b>", "standoff": 12}, "range": [0, y_max], "dtick": float(pressure_step_bar) if pressure_mode == "Pressure Step" else 20, "showgrid": True, "gridcolor": "#C7C7C7", "gridwidth": 1},
-        yaxis2={"title": {"text": "<b>ATTEMPTS</b>", "standoff": 12}, "overlaying": "y", "side": "right", "range": [0, max(4, max_attempts + 1)], "dtick": 1, "showgrid": True, "gridcolor": "#C7C7C7", "gridwidth": 1},
+        xaxis={"title": {"text": "<b>VOLUME STEP (mL)</b>", "standoff": 18}, "range": [0, x_max], "dtick": float(step_volume_ml)},
+        yaxis={"title": {"text": "<b>PRESSURE (bar)</b>", "standoff": 12}, "range": [0, y_max], "dtick": float(pressure_step_bar) if pressure_mode == "Pressure Step" else 20},
+        yaxis2={"title": {"text": "<b>ATTEMPTS</b>", "standoff": 12}, "overlaying": "y", "side": "right", "range": [0, max(4, max_attempts + 1)], "dtick": 1},
         barmode="overlay", hovermode="x unified",
-        legend={"orientation": "h", "x": 0.5, "xanchor": "center", "y": 1.03, "yanchor": "bottom", "font": {"family": "Times New Roman", "size": 12}, "bgcolor": "rgba(255,255,255,0.9)"},
-        plot_bgcolor="white", paper_bgcolor="white", height=720,
-        margin={"l": 90, "r": 90, "t": 150, "b": 90},
+        legend={"orientation": "h", "x": 0.5, "xanchor": "center", "y": 1.03, "yanchor": "bottom", "bgcolor": "rgba(255,255,255,0.9)"},
+        plot_bgcolor="white", paper_bgcolor="white", height=720, margin={"l": 90, "r": 90, "t": 150, "b": 90},
     )
     return figure
 
@@ -1814,43 +1521,34 @@ def create_premixing_volume_step_plot(
 # =============================================================================
 
 def build_wetting_rise_time_table(wetting_data):
-    columns = [
-        "Extruder", "Run Number", "Date & Time", "Step Name",
-        "Time taken to reach vacuum rise (min)", "Rise time (Sec)",
-        "Vacuum Timer Start", "Source Page",
-    ]
+    columns = ["Extruder", "Run Number", "Date & Time", "Step Name", "Time taken to reach vacuum rise (min)", "Rise time (Sec)", "Vacuum Timer Start", "Source Page"]
     if wetting_data.empty:
         return pd.DataFrame(columns=columns)
     work = wetting_data.copy()
-    if "Run Number" not in work.columns:
-        work["Run Number"] = 1
-    work["Run Number"] = pd.to_numeric(work["Run Number"], errors="coerce").fillna(1).astype(int)
+    work["Run Number"] = pd.to_numeric(work.get("Run Number", 1), errors="coerce").fillna(1).astype(int)
     work["Normalized Step"] = work["Step Name"].astype(str).str.replace(r"\s+", " ", regex=True).str.strip().str.casefold()
     work = work[work["Normalized Step"].isin({"start timeout timer", "vacuum timers", "stop vacuum timer", "revacuum"})]
-    work = work.sort_values(["Extruder", "Run Number", "Source Page", "Source Line"], kind="stable").drop_duplicates(
-        ["Extruder", "Run Number", "Date & Time", "Normalized Step"]
-    )
+    work = work.sort_values(["Extruder", "Run Number", "Source Page", "Source Line"], kind="stable").drop_duplicates(["Extruder", "Run Number", "Date & Time", "Normalized Step"])
 
     output = []
     for (extruder, run_number), group in work.groupby(["Extruder", "Run Number"], sort=True):
         starts = group[group["Normalized Step"].eq("start timeout timer")]
         if starts.empty:
             continue
-        time_zero, last_timer = starts.iloc[0]["Date & Time"], None
+        t0, last_timer = starts.iloc[0]["Date & Time"], None
         for _, row in group.iterrows():
-            event_time, step = row["Date & Time"], row["Normalized Step"]
-            if pd.isna(event_time) or event_time < time_zero:
+            ts, step = row["Date & Time"], row["Normalized Step"]
+            if pd.isna(ts) or ts < t0:
                 continue
-            rise, paired_start = pd.NA, pd.NaT
+            rise, paired = pd.NA, pd.NaT
             if step == "vacuum timers":
-                last_timer = event_time
-            elif step == "stop vacuum timer" and last_timer is not None and last_timer <= event_time:
-                rise, paired_start = (event_time - last_timer).total_seconds(), last_timer
+                last_timer = ts
+            elif step == "stop vacuum timer" and last_timer is not None and last_timer <= ts:
+                rise, paired = (ts - last_timer).total_seconds(), last_timer
             output.append({
-                "Extruder": int(extruder), "Run Number": int(run_number),
-                "Date & Time": event_time, "Step Name": row["Step Name"],
-                "Time taken to reach vacuum rise (min)": (event_time - time_zero).total_seconds() / 60,
-                "Rise time (Sec)": rise, "Vacuum Timer Start": paired_start, "Source Page": row["Source Page"],
+                "Extruder": int(extruder), "Run Number": int(run_number), "Date & Time": ts,
+                "Step Name": row["Step Name"], "Time taken to reach vacuum rise (min)": (ts - t0).total_seconds() / 60,
+                "Rise time (Sec)": rise, "Vacuum Timer Start": paired, "Source Page": row["Source Page"],
             })
     result = pd.DataFrame(output, columns=columns)
     if not result.empty:
@@ -1863,49 +1561,23 @@ def assign_mixing_runs_from_summaries(mixing_data, summaries):
     if data.empty or ("Run Number" in data.columns and data["Run Number"].notna().any()):
         return data
     data["Run Number"], data["Process Start"] = pd.NA, pd.NaT
-    mixing_summaries = summaries[summaries["Stage"].eq("MIXING")].copy()
-    if mixing_summaries.empty:
+    ms = summaries[summaries["Stage"].eq("MIXING")].copy()
+    if ms.empty:
         data["Run Number"] = 1
         return data
-    mixing_summaries = mixing_summaries.sort_values("Source Page")
-    if "Run Number" not in mixing_summaries.columns:
-        mixing_summaries["Run Number"] = mixing_summaries.groupby("Extruder", dropna=False).cumcount() + 1
-    for _, run in mixing_summaries.iterrows():
-        start, end = run.get("Process start"), run.get("Process end")
+    ms = ms.sort_values("Source Page")
+    if "Run Number" not in ms.columns:
+        ms["Run Number"] = ms.groupby("Extruder", dropna=False).cumcount() + 1
+    for _, run in ms.iterrows():
         mask = data["Extruder"].eq(run["Extruder"])
-        if pd.notna(start):
-            mask &= data["Date & Time"].ge(start)
-        if pd.notna(end):
-            mask &= data["Date & Time"].le(end)
+        if pd.notna(run.get("Process start")):
+            mask &= data["Date & Time"].ge(run["Process start"])
+        if pd.notna(run.get("Process end")):
+            mask &= data["Date & Time"].le(run["Process end"])
         data.loc[mask, "Run Number"] = int(run["Run Number"])
-        data.loc[mask, "Process Start"] = start
+        data.loc[mask, "Process Start"] = run.get("Process start")
     data["Run Number"] = pd.to_numeric(data["Run Number"], errors="coerce").fillna(1).astype(int)
     return data
-
-
-def ensure_mixing_pressure_schema(mixing_pressure_table, datalog, summaries):
-    required = {
-        "Extruder", "Run Number", "Process Start", "Orifice", "Cycle",
-        "Max Pressure Left - Move Right (bar)", "Max Pressure Right - Move Left (bar)",
-    }
-    table = mixing_pressure_table.copy() if isinstance(mixing_pressure_table, pd.DataFrame) else pd.DataFrame()
-    if not table.empty and required.issubset(table.columns):
-        table["Run Number"] = pd.to_numeric(table["Run Number"], errors="coerce").fillna(1).astype(int)
-        return table
-    mixing_data = (
-        datalog[datalog["Stage"].eq("MIXING")].copy()
-        if isinstance(datalog, pd.DataFrame) and not datalog.empty and "Stage" in datalog.columns
-        else pd.DataFrame()
-    )
-    if mixing_data.empty:
-        return build_mixing_max_pressure_table(mixing_data)
-    rebuilt = build_mixing_max_pressure_table(assign_mixing_runs_from_summaries(mixing_data, summaries))
-    if "Run Number" not in rebuilt.columns:
-        rebuilt["Run Number"] = 1
-    if "Process Start" not in rebuilt.columns:
-        rebuilt["Process Start"] = pd.NaT
-    rebuilt["Run Number"] = pd.to_numeric(rebuilt["Run Number"], errors="coerce").fillna(1).astype(int)
-    return rebuilt
 
 
 def build_mixing_max_pressure_table(mixing_data):
@@ -1917,14 +1589,12 @@ def build_mixing_max_pressure_table(mixing_data):
     ]
     if mixing_data.empty:
         return pd.DataFrame(columns=columns)
-
     work = mixing_data.copy()
     for col in ("Current Cycle", "Loadcell Left (bar)", "Loadcell Right (bar)"):
         work[col] = pd.to_numeric(work[col], errors="coerce")
     work["Step Name"] = work["Step Name"].map(normalize_mixing_step_name)
     work["Normalized Step"] = work["Step Name"].astype(str).str.replace(r"\s+", " ", regex=True).str.strip().str.casefold()
-    if "Run Number" not in work.columns:
-        work["Run Number"] = 1
+    work["Run Number"] = pd.to_numeric(work.get("Run Number", 1), errors="coerce").fillna(1).astype(int)
     if "Process Start" not in work.columns:
         work["Process Start"] = pd.NaT
 
@@ -1935,36 +1605,41 @@ def build_mixing_max_pressure_table(mixing_data):
         "1.5 mm": r"extrusion\s*:?\s*1[.,]5\s*mm\s+to\s+accumulator\s+(?:right|left)",
     }
     output = []
-    for (extruder, run_number), extruder_data in work.groupby(["Extruder", "Run Number"], sort=True, dropna=False):
-        process_start = extruder_data["Process Start"].dropna().min()
-        for orifice, pattern in patterns.items():
-            stage_data = extruder_data[extruder_data["Normalized Step"].str.contains(pattern, regex=True, na=False)].copy()
-            stage_data = stage_data[stage_data["Current Cycle"].gt(0)]
-            if stage_data.empty:
-                continue
-            for cycle, cycle_data in stage_data.groupby("Current Cycle", sort=True):
-                right_move = cycle_data[cycle_data["Normalized Step"].str.endswith("accumulator right")]
-                left_move = cycle_data[cycle_data["Normalized Step"].str.endswith("accumulator left")]
+    for (extruder, run_number), edata in work.groupby(["Extruder", "Run Number"], sort=True, dropna=False):
+        pstart = edata["Process Start"].dropna().min()
+        for orifice, pat in patterns.items():
+            sdata = edata[edata["Normalized Step"].str.contains(pat, regex=True, na=False) & edata["Current Cycle"].gt(0)]
+            for cycle, cdata in sdata.groupby("Current Cycle", sort=True):
+                rm = cdata[cdata["Normalized Step"].str.endswith("accumulator right")]
+                lm = cdata[cdata["Normalized Step"].str.endswith("accumulator left")]
                 output.append({
-                    "Extruder": int(extruder),
-                    "Run Number": int(run_number) if pd.notna(run_number) else 1,
-                    "Process Start": process_start, "Orifice": orifice, "Cycle": int(cycle),
-                    "Max Pressure Left - Move Right (bar)": right_move["Loadcell Left (bar)"].max() if not right_move.empty else pd.NA,
-                    "Max Pressure Right - Move Left (bar)": left_move["Loadcell Right (bar)"].max() if not left_move.empty else pd.NA,
-                    "Move Right Start": right_move["Date & Time"].min() if not right_move.empty else pd.NaT,
-                    "Move Right End": right_move["Date & Time"].max() if not right_move.empty else pd.NaT,
-                    "Move Left Start": left_move["Date & Time"].min() if not left_move.empty else pd.NaT,
-                    "Move Left End": left_move["Date & Time"].max() if not left_move.empty else pd.NaT,
-                    "Move Right Source Pages": ", ".join(map(str, sorted(right_move["Source Page"].dropna().astype(int).unique()))) if not right_move.empty else "",
-                    "Move Left Source Pages": ", ".join(map(str, sorted(left_move["Source Page"].dropna().astype(int).unique()))) if not left_move.empty else "",
+                    "Extruder": int(extruder), "Run Number": int(run_number), "Process Start": pstart,
+                    "Orifice": orifice, "Cycle": int(cycle),
+                    "Max Pressure Left - Move Right (bar)": rm["Loadcell Left (bar)"].max() if not rm.empty else pd.NA,
+                    "Max Pressure Right - Move Left (bar)": lm["Loadcell Right (bar)"].max() if not lm.empty else pd.NA,
+                    "Move Right Start": rm["Date & Time"].min() if not rm.empty else pd.NaT,
+                    "Move Right End": rm["Date & Time"].max() if not rm.empty else pd.NaT,
+                    "Move Left Start": lm["Date & Time"].min() if not lm.empty else pd.NaT,
+                    "Move Left End": lm["Date & Time"].max() if not lm.empty else pd.NaT,
+                    "Move Right Source Pages": ", ".join(map(str, sorted(rm["Source Page"].dropna().astype(int).unique()))) if not rm.empty else "",
+                    "Move Left Source Pages": ", ".join(map(str, sorted(lm["Source Page"].dropna().astype(int).unique()))) if not lm.empty else "",
                 })
-
     result = pd.DataFrame(output, columns=columns)
     if result.empty:
         return result
     pcols = ["Max Pressure Left - Move Right (bar)", "Max Pressure Right - Move Left (bar)"]
     result[pcols] = result[pcols].apply(pd.to_numeric, errors="coerce")
     return result.sort_values(["Extruder", "Run Number", "Orifice", "Cycle"]).reset_index(drop=True)
+
+
+def ensure_mixing_pressure_schema(table, datalog, summaries):
+    required = {"Extruder", "Run Number", "Process Start", "Orifice", "Cycle", "Max Pressure Left - Move Right (bar)", "Max Pressure Right - Move Left (bar)"}
+    df = table.copy() if isinstance(table, pd.DataFrame) else pd.DataFrame()
+    if not df.empty and required.issubset(df.columns):
+        df["Run Number"] = pd.to_numeric(df["Run Number"], errors="coerce").fillna(1).astype(int)
+        return df
+    mdata = datalog[datalog["Stage"].eq("MIXING")].copy() if isinstance(datalog, pd.DataFrame) and not datalog.empty and "Stage" in datalog.columns else pd.DataFrame()
+    return build_mixing_max_pressure_table(assign_mixing_runs_from_summaries(mdata, summaries)) if not mdata.empty else build_mixing_max_pressure_table(mdata)
 
 
 def build_blending_max_pressure_table(blending_data):
@@ -1976,152 +1651,115 @@ def build_blending_max_pressure_table(blending_data):
     ]
     if blending_data.empty:
         return pd.DataFrame(columns=columns)
-
     work = blending_data.copy()
-    if "Run Number" not in work.columns:
-        work["Run Number"] = 1
-    work["Run Number"] = pd.to_numeric(work["Run Number"], errors="coerce").fillna(1).astype(int)
+    work["Run Number"] = pd.to_numeric(work.get("Run Number", 1), errors="coerce").fillna(1).astype(int)
     for col in ("Current Cycle", "Loadcell Left (bar)", "Loadcell Right (bar)"):
         work[col] = pd.to_numeric(work[col], errors="coerce")
     work["Normalized Step"] = work["Step Name"].astype(str).str.replace(r"\s+", " ", regex=True).str.strip().str.casefold()
-    work = work[
-        work["Normalized Step"].str.match(r"^blending to accumulator (?:right|left)$", na=False)
-        & work["Current Cycle"].gt(0)
-    ].sort_values(["Extruder", "Run Number", "Source Page", "Source Line"], kind="stable")
+    work = work[work["Normalized Step"].str.match(r"^blending to accumulator (?:right|left)$", na=False) & work["Current Cycle"].gt(0)].sort_values(["Extruder", "Run Number", "Source Page", "Source Line"], kind="stable")
 
     phase_frames = []
     for _, group in work.groupby(["Extruder", "Run Number"], sort=True):
         group = group.copy()
-        phase, previous_cycle, phases = "Pre-pH Blending", None, []
-        for cycle in group["Current Cycle"]:
-            if phase == "Pre-pH Blending" and previous_cycle is not None and cycle < previous_cycle and cycle <= 5:
+        phase, prev_c, phases = "Pre-pH Blending", None, []
+        for c in group["Current Cycle"]:
+            if phase == "Pre-pH Blending" and prev_c is not None and c < prev_c and c <= 5:
                 phase = "Post-pH Blending"
             phases.append(phase)
-            previous_cycle = cycle
+            prev_c = c
         group["Blending Phase"] = phases
         phase_frames.append(group)
-
     if not phase_frames:
         return pd.DataFrame(columns=columns)
     work = pd.concat(phase_frames, ignore_index=True)
 
     output = []
-    for (extruder, run_number, phase, cycle), cycle_data in work.groupby(
-        ["Extruder", "Run Number", "Blending Phase", "Current Cycle"], sort=True
-    ):
-        right_move = cycle_data[cycle_data["Normalized Step"].eq("blending to accumulator right")]
-        left_move = cycle_data[cycle_data["Normalized Step"].eq("blending to accumulator left")]
+    for (extruder, run_number, phase, cycle), cdata in work.groupby(["Extruder", "Run Number", "Blending Phase", "Current Cycle"], sort=True):
+        rm = cdata[cdata["Normalized Step"].eq("blending to accumulator right")]
+        lm = cdata[cdata["Normalized Step"].eq("blending to accumulator left")]
         output.append({
-            "Extruder": int(extruder), "Run Number": int(run_number),
-            "Blending Phase": phase, "Cycle": int(cycle),
-            "Max Pressure Left - Move Right (bar)": right_move["Loadcell Left (bar)"].max() if not right_move.empty else pd.NA,
-            "Max Pressure Right - Move Left (bar)": left_move["Loadcell Right (bar)"].max() if not left_move.empty else pd.NA,
-            "Move Right Start": right_move["Date & Time"].min() if not right_move.empty else pd.NaT,
-            "Move Right End": right_move["Date & Time"].max() if not right_move.empty else pd.NaT,
-            "Move Left Start": left_move["Date & Time"].min() if not left_move.empty else pd.NaT,
-            "Move Left End": left_move["Date & Time"].max() if not left_move.empty else pd.NaT,
-            "Move Right Source Pages": ", ".join(map(str, sorted(right_move["Source Page"].dropna().astype(int).unique()))) if not right_move.empty else "",
-            "Move Left Source Pages": ", ".join(map(str, sorted(left_move["Source Page"].dropna().astype(int).unique()))) if not left_move.empty else "",
+            "Extruder": int(extruder), "Run Number": int(run_number), "Blending Phase": phase, "Cycle": int(cycle),
+            "Max Pressure Left - Move Right (bar)": rm["Loadcell Left (bar)"].max() if not rm.empty else pd.NA,
+            "Max Pressure Right - Move Left (bar)": lm["Loadcell Right (bar)"].max() if not lm.empty else pd.NA,
+            "Move Right Start": rm["Date & Time"].min() if not rm.empty else pd.NaT,
+            "Move Right End": rm["Date & Time"].max() if not rm.empty else pd.NaT,
+            "Move Left Start": lm["Date & Time"].min() if not lm.empty else pd.NaT,
+            "Move Left End": lm["Date & Time"].max() if not lm.empty else pd.NaT,
+            "Move Right Source Pages": ", ".join(map(str, sorted(rm["Source Page"].dropna().astype(int).unique()))) if not rm.empty else "",
+            "Move Left Source Pages": ", ".join(map(str, sorted(lm["Source Page"].dropna().astype(int).unique()))) if not lm.empty else "",
         })
-
     result = pd.DataFrame(output, columns=columns)
     pcols = ["Max Pressure Left - Move Right (bar)", "Max Pressure Right - Move Left (bar)"]
     result[pcols] = result[pcols].apply(pd.to_numeric, errors="coerce")
-    result["Blending Phase"] = result["Blending Phase"].astype(
-        pd.CategoricalDtype(["Pre-pH Blending", "Post-pH Blending"], ordered=True)
-    )
+    result["Blending Phase"] = result["Blending Phase"].astype(pd.CategoricalDtype(["Pre-pH Blending", "Post-pH Blending"], ordered=True))
     return result.sort_values(["Extruder", "Run Number", "Blending Phase", "Cycle"]).reset_index(drop=True)
 
 
 def create_blending_pressure_plot(table, extruder, run_number, phase, batch_number):
-    data = table[
-        table["Extruder"].eq(extruder) & table["Run Number"].eq(run_number)
-        & table["Blending Phase"].astype(str).eq(phase)
-    ].sort_values("Cycle").copy()
-
-    figure = go.Figure()
-    series = [
+    data = table[table["Extruder"].eq(extruder) & table["Run Number"].eq(run_number) & table["Blending Phase"].astype(str).eq(phase)].sort_values("Cycle").copy()
+    fig = go.Figure()
+    for col, name, color, sym, dcols in [
         ("Max Pressure Left - Move Right (bar)", "Loadcell Left Max - movement to accumulator right", "#9BBB59", "triangle-up", ["Move Right Start", "Move Right End", "Move Right Source Pages"]),
         ("Max Pressure Right - Move Left (bar)", "Loadcell Right Max - movement to accumulator left", "#4F81BD", "diamond", ["Move Left Start", "Move Left End", "Move Left Source Pages"]),
-    ]
-    for column, name, color, symbol, detail_columns in series:
-        values = data.dropna(subset=[column]).copy()
-        if values.empty:
+    ]:
+        vals = data.dropna(subset=[col]).copy()
+        if vals.empty:
             continue
-        custom = values[detail_columns].copy()
-        for date_column in detail_columns[:2]:
-            custom[date_column] = pd.to_datetime(custom[date_column], errors="coerce").dt.strftime("%d-%m-%Y %H:%M:%S")
-        figure.add_trace(go.Scatter(
-            x=values["Cycle"], y=values[column], mode="lines+markers", name=name,
-            customdata=custom.to_numpy(), line={"color": color, "width": 2},
-            marker={"color": color, "size": 8, "symbol": symbol},
-            hovertemplate=(
-                f"<b>{name}</b><br>Run: {int(run_number)}<br>Phase: {phase}<br>Cycle: %{{x}}<br>"
-                "Maximum pressure: %{y:.2f} bar<br>Movement start: %{customdata[0]}<br>"
-                "Movement end: %{customdata[1]}<br>Source page(s): %{customdata[2]}<extra></extra>"
-            ),
+        custom = vals[dcols].copy()
+        for dc in dcols[:2]:
+            custom[dc] = pd.to_datetime(custom[dc], errors="coerce").dt.strftime("%d-%m-%Y %H:%M:%S")
+        fig.add_trace(go.Scatter(
+            x=vals["Cycle"], y=vals[col], mode="lines+markers", name=name, customdata=custom.to_numpy(),
+            line={"color": color, "width": 2}, marker={"color": color, "size": 8, "symbol": sym},
+            hovertemplate=f"<b>{name}</b><br>Run: {int(run_number)}<br>Phase: {phase}<br>Cycle: %{{x}}<br>Max pressure: %{{y:.2f}} bar<br>Start: %{{customdata[0]}}<br>End: %{{customdata[1]}}<br>Page(s): %{{customdata[2]}}<extra></extra>",
         ))
-
-    expected_cycles = 60 if phase == "Pre-pH Blending" else 100
-    max_cycle = int(data["Cycle"].max()) if not data.empty else expected_cycles
-    max_pressure = data[["Max Pressure Left - Move Right (bar)", "Max Pressure Right - Move Left (bar)"]].max().max() if not data.empty else 160
-    y_max = max(160, float(max_pressure) * 1.12) if pd.notna(max_pressure) else 160
-    figure.update_layout(
+    exp_c = 60 if phase == "Pre-pH Blending" else 100
+    max_c = int(data["Cycle"].max()) if not data.empty else exp_c
+    max_p = data[["Max Pressure Left - Move Right (bar)", "Max Pressure Right - Move Left (bar)"]].max().max() if not data.empty else 160
+    fig.update_layout(
         title={"text": f"{batch_number}<br>EXTRUDER - {int(extruder)} | RUN {int(run_number)} | {phase}", "x": 0.5, "xanchor": "center"},
         xaxis_title="Cycles", yaxis_title="Maximum Pressure (bar)",
-        xaxis={"range": [0, max(expected_cycles, max_cycle) + 2], "showgrid": True, "gridcolor": "#C7C7C7", "gridwidth": 1},
-        yaxis={"range": [0, y_max], "showgrid": True, "gridcolor": "#C7C7C7", "gridwidth": 1},
+        xaxis={"range": [0, max(exp_c, max_c) + 2]}, yaxis={"range": [0, max(160, float(max_p) * 1.12) if pd.notna(max_p) else 160]},
         hovermode="closest", legend={"orientation": "h", "x": 0.5, "xanchor": "center", "y": -0.20},
         height=620, margin={"l": 70, "r": 30, "t": 100, "b": 120},
     )
-    return figure
+    return fig
 
 
 def create_wetting_rise_time_plot(table, batch_number, limit):
-    normalized_steps = table["Step Name"].astype(str).str.replace(r"\s+", " ", regex=True).str.strip().str.casefold()
-    plot_data = table[normalized_steps.eq("stop vacuum timer")].dropna(
-        subset=["Time taken to reach vacuum rise (min)", "Rise time (Sec)"]
-    ).copy()
-    if "Run Number" not in plot_data.columns:
-        plot_data["Run Number"] = 1
+    norm = table["Step Name"].astype(str).str.replace(r"\s+", " ", regex=True).str.strip().str.casefold()
+    pdata = table[norm.eq("stop vacuum timer")].dropna(subset=["Time taken to reach vacuum rise (min)", "Rise time (Sec)"]).copy()
+    if "Run Number" not in pdata.columns:
+        pdata["Run Number"] = 1
+    fig = go.Figure()
+    styles = {1: ("triangle-up", "#9BBB59"), 2: ("x", "#35A9D6"), 3: ("circle", "#4F81BD")}
+    run_syms = ["triangle-up", "x", "circle", "square", "diamond", "star"]
+    runs_per_ext = pdata.groupby("Extruder")["Run Number"].nunique().to_dict() if not pdata.empty else {}
 
-    figure = go.Figure()
-    styles = {1: {"symbol": "triangle-up", "color": "#9BBB59"}, 2: {"symbol": "x", "color": "#35A9D6"}, 3: {"symbol": "circle", "color": "#4F81BD"}}
-    run_symbols = ["triangle-up", "x", "circle", "square", "diamond", "star"]
-    runs_per_extruder = plot_data.groupby("Extruder")["Run Number"].nunique().to_dict() if not plot_data.empty else {}
-
-    for (extruder, run_number), values in plot_data.groupby(["Extruder", "Run Number"], sort=True):
-        values = values.sort_values("Time taken to reach vacuum rise (min)", kind="stable")
-        base_style = styles.get(int(extruder), {"symbol": "circle", "color": "#666666"})
-        has_multiple = runs_per_extruder.get(extruder, 1) > 1
-        label = f"EXTRUDER - {int(extruder):02d} (Run {int(run_number)})" if has_multiple else f"EXTRUDER - {int(extruder):02d}"
-        symbol = run_symbols[(int(run_number) - 1) % len(run_symbols)] if has_multiple else base_style["symbol"]
-        custom_data = values[["Date & Time", "Step Name", "Vacuum Timer Start", "Source Page", "Run Number"]].copy()
-        custom_data["Date & Time"] = custom_data["Date & Time"].dt.strftime("%d-%m-%Y %H:%M:%S")
-        custom_data["Vacuum Timer Start"] = custom_data["Vacuum Timer Start"].dt.strftime("%d-%m-%Y %H:%M:%S")
-
-        figure.add_trace(go.Scatter(
-            x=values["Time taken to reach vacuum rise (min)"], y=values["Rise time (Sec)"],
-            mode="markers", name=label, customdata=custom_data.to_numpy(),
-            marker={"symbol": symbol, "color": base_style["color"], "size": 9, "line": {"width": 1, "color": base_style["color"]}},
-            hovertemplate=(
-                "<b>%{fullData.name}</b><br>Run: %{customdata[4]}<br>Date & Time: %{customdata[0]}<br>"
-                "Step Name: %{customdata[1]}<br>Elapsed time: %{x:.3f} min<br>Rise time: %{y:.0f} sec<br>"
-                "Vacuum Timer Start: %{customdata[2]}<br>Source Page: %{customdata[3]}<extra></extra>"
-            ),
+    for (ext, rn), vals in pdata.groupby(["Extruder", "Run Number"], sort=True):
+        vals = vals.sort_values("Time taken to reach vacuum rise (min)", kind="stable")
+        base_sym, color = styles.get(int(ext), ("circle", "#666666"))
+        multi = runs_per_ext.get(ext, 1) > 1
+        label = f"EXTRUDER - {int(ext):02d} (Run {int(rn)})" if multi else f"EXTRUDER - {int(ext):02d}"
+        sym = run_syms[(int(rn) - 1) % len(run_syms)] if multi else base_sym
+        custom = vals[["Date & Time", "Step Name", "Vacuum Timer Start", "Source Page", "Run Number"]].copy()
+        custom["Date & Time"] = custom["Date & Time"].dt.strftime("%d-%m-%Y %H:%M:%S")
+        custom["Vacuum Timer Start"] = custom["Vacuum Timer Start"].dt.strftime("%d-%m-%Y %H:%M:%S")
+        fig.add_trace(go.Scatter(
+            x=vals["Time taken to reach vacuum rise (min)"], y=vals["Rise time (Sec)"], mode="markers", name=label,
+            customdata=custom.to_numpy(), marker={"symbol": sym, "color": color, "size": 9, "line": {"width": 1, "color": color}},
+            hovertemplate="<b>%{fullData.name}</b><br>Run: %{customdata[4]}<br>Date & Time: %{customdata[0]}<br>Step: %{customdata[1]}<br>Elapsed: %{x:.3f} min<br>Rise time: %{y:.0f} sec<br>Timer start: %{customdata[2]}<br>Page: %{customdata[3]}<extra></extra>",
         ))
-
-    x_max = max(10.0, float(plot_data["Time taken to reach vacuum rise (min)"].max()) * 1.08 if not plot_data.empty else 10.0)
-    figure.add_hline(y=limit, line_color="#C0504D", line_width=3, annotation_text="RISE TIME LIMIT", annotation_position="top right", annotation_font_color="#C0504D")
-    figure.update_layout(
+    x_max = max(10.0, float(pdata["Time taken to reach vacuum rise (min)"].max()) * 1.08 if not pdata.empty else 10.0)
+    fig.add_hline(y=limit, line_color="#C0504D", line_width=3, annotation_text="RISE TIME LIMIT", annotation_position="top right", annotation_font_color="#C0504D")
+    fig.update_layout(
         title={"text": str(batch_number), "x": 0.5, "xanchor": "center"},
         xaxis_title="Time taken to reach vacuum rise (min)", yaxis_title="Rise time (Sec)",
-        xaxis={"range": [0, x_max], "showgrid": True, "gridcolor": "#C7C7C7", "gridwidth": 1},
-        yaxis={"range": [0, max(700.0, limit * 1.15)], "showgrid": True, "gridcolor": "#C7C7C7", "gridwidth": 1},
+        xaxis={"range": [0, x_max]}, yaxis={"range": [0, max(700.0, limit * 1.15)]},
         hovermode="closest", legend={"x": 0.72, "y": 0.45, "bgcolor": "rgba(255,255,255,0.65)"},
         height=700, margin={"l": 70, "r": 30, "t": 80, "b": 70},
     )
-    return figure
+    return fig
 
 
 # =============================================================================
@@ -2129,72 +1767,46 @@ def create_wetting_rise_time_plot(table, batch_number, limit):
 # =============================================================================
 
 def _hex_to_rgba(hex_color, opacity):
-    color = str(hex_color).lstrip("#")
-    if len(color) != 6:
-        color = "FFFFFF"
-    r, g, b = (int(color[i:i + 2], 16) for i in (0, 2, 4))
-    return f"rgba({r},{g},{b},{float(opacity):.3f})"
+    c = str(hex_color).lstrip("#")
+    c = c if len(c) == 6 else "FFFFFF"
+    return f"rgba({int(c[0:2], 16)},{int(c[2:4], 16)},{int(c[4:6], 16)},{float(opacity):.3f})"
 
 
 def _legend_layout_from_state(font_family, default_font_size):
     preset = st.session_state.get("legend_box_preset", "Horizontal rectangle")
-    position = st.session_state.get("legend_position_preset", "Bottom center")
-    preset_values = {
-        "Horizontal rectangle": ("h", 520, 35), "Vertical rectangle": ("v", 240, 70),
-        "Compact square": ("v", 260, 45), "Wide rectangle": ("h", 900, 28),
-    }
-    if preset in preset_values:
-        orientation, width, height_percent = preset_values[preset]
+    pos = st.session_state.get("legend_position_preset", "Bottom center")
+    presets = {"Horizontal rectangle": ("h", 520, 35), "Vertical rectangle": ("v", 240, 70), "Compact square": ("v", 260, 45), "Wide rectangle": ("h", 900, 28)}
+    if preset in presets:
+        orient, width, h_pct = presets[preset]
     else:
-        orientation = "h" if st.session_state.get("legend_orientation", "Horizontal") == "Horizontal" else "v"
-        width = int(st.session_state.get("legend_box_width", 520))
-        height_percent = int(st.session_state.get("legend_box_height_percent", 35))
+        orient = "h" if st.session_state.get("legend_orientation", "Horizontal") == "Horizontal" else "v"
+        width, h_pct = int(st.session_state.get("legend_box_width", 520)), int(st.session_state.get("legend_box_height_percent", 35))
 
-    positions = {
-        "Bottom center": (0.5, -0.20, "center", "top"), "Top center": (0.5, 1.02, "center", "bottom"),
-        "Right": (1.02, 0.5, "left", "middle"), "Left": (-0.02, 0.5, "right", "middle"),
-    }
-    if position == "Custom":
-        x_val, y_val = float(st.session_state.get("legend_custom_x", 0.5)), float(st.session_state.get("legend_custom_y", -0.20))
-        x_anchor, y_anchor = "center", "top"
-    else:
-        x_val, y_val, x_anchor, y_anchor = positions[position]
+    positions = {"Bottom center": (0.5, -0.20, "center", "top"), "Top center": (0.5, 1.02, "center", "bottom"), "Right": (1.02, 0.5, "left", "middle"), "Left": (-0.02, 0.5, "right", "middle")}
+    xv, yv, xa, ya = (float(st.session_state.get("legend_custom_x", 0.5)), float(st.session_state.get("legend_custom_y", -0.20)), "center", "top") if pos == "Custom" else positions[pos]
 
     legend = {
-        "visible": bool(st.session_state.get("legend_visible", True)),
-        "orientation": orientation, "x": x_val, "y": y_val,
-        "xanchor": x_anchor, "yanchor": y_anchor,
+        "visible": bool(st.session_state.get("legend_visible", True)), "orientation": orient,
+        "x": xv, "y": yv, "xanchor": xa, "yanchor": ya,
         "bgcolor": _hex_to_rgba(st.session_state.get("legend_background_color", "#FFFFFF"), st.session_state.get("legend_background_opacity", 0.90)),
         "bordercolor": st.session_state.get("legend_border_color", "#000000"),
         "borderwidth": float(st.session_state.get("legend_border_width", 1.0)),
         "font": {"family": font_family, "size": int(st.session_state.get("legend_font_size", default_font_size)), "color": "#000000"},
-        "maxheight": max(0.10, min(1.0, height_percent / 100.0)),
-        "itemsizing": "constant", "tracegroupgap": 6,
+        "maxheight": max(0.10, min(1.0, h_pct / 100.0)), "itemsizing": "constant", "tracegroupgap": 6,
     }
-    if orientation == "h":
-        legend["entrywidth"] = max(40, width // 3)
-        legend["entrywidthmode"] = "pixels"
+    if orient == "h":
+        legend["entrywidth"], legend["entrywidthmode"] = max(40, width // 3), "pixels"
     return legend
 
 
 def graph_style_signature(font_family, font_size):
-    parts = [
-        str(font_family), str(int(font_size)),
-        str(st.session_state.get("legend_box_preset", "Horizontal rectangle")),
-        str(st.session_state.get("legend_position_preset", "Bottom center")),
-        str(st.session_state.get("legend_orientation", "Horizontal")),
-        str(st.session_state.get("legend_custom_x", 0.5)),
-        str(st.session_state.get("legend_custom_y", -0.20)),
-        str(st.session_state.get("legend_box_width", 520)),
-        str(st.session_state.get("legend_box_height_percent", 35)),
-        str(st.session_state.get("legend_border_width", 1.0)),
-        str(st.session_state.get("legend_font_size", font_size)),
-        str(st.session_state.get("legend_background_color", "#FFFFFF")),
-        str(st.session_state.get("legend_border_color", "#000000")),
-        str(st.session_state.get("legend_background_opacity", 0.90)),
-        str(st.session_state.get("legend_visible", True)),
+    keys = [
+        "legend_box_preset", "legend_position_preset", "legend_orientation", "legend_custom_x",
+        "legend_custom_y", "legend_box_width", "legend_box_height_percent", "legend_border_width",
+        "legend_font_size", "legend_background_color", "legend_border_color", "legend_background_opacity", "legend_visible",
     ]
-    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:12]
+    raw = "|".join([str(font_family), str(int(font_size))] + [str(st.session_state.get(k, "")) for k in keys])
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
 
 
 def apply_graph_style(figure, font_family="Times New Roman", font_size=12):
@@ -2206,15 +1818,14 @@ def apply_graph_style(figure, font_family="Times New Roman", font_size=12):
         showlegend=bool(st.session_state.get("legend_visible", True)),
         legend=_legend_layout_from_state(font_family, size),
     )
-    axis_cfg = {
-        "showgrid": True, "gridcolor": "#C7C7C7", "gridwidth": 1,
-        "showline": True, "mirror": True, "linewidth": 1.5,
-        "linecolor": "#000000", "ticks": "outside",
+    ax = {
+        "showgrid": True, "gridcolor": "#C7C7C7", "gridwidth": 1, "showline": True, "mirror": True,
+        "linewidth": 1.5, "linecolor": "#000000", "ticks": "outside",
         "tickfont": {"family": font_family, "size": size, "color": "#000000"},
         "title_font": {"family": font_family, "size": size, "color": "#000000"},
     }
-    figure.update_xaxes(**axis_cfg)
-    figure.update_yaxes(**axis_cfg)
+    figure.update_xaxes(**ax)
+    figure.update_yaxes(**ax)
     return figure
 
 
@@ -2223,11 +1834,11 @@ def graph_display_controls():
         st.markdown("### Application Controls")
         if st.button("Clear processed reports and cache", width="stretch"):
             st.cache_data.clear()
-            for state_key in list(st.session_state):
-                if state_key.startswith(("generated_excel_", "generated_html_")):
-                    del st.session_state[state_key]
-            for state_key in ("pdf_processing_status", "pdf_processing_errors", "upload_fingerprints"):
-                st.session_state.pop(state_key, None)
+            for k in list(st.session_state):
+                if k.startswith(("generated_excel_", "generated_html_")):
+                    del st.session_state[k]
+            for k in ("pdf_processing_status", "pdf_processing_errors", "upload_fingerprints"):
+                st.session_state.pop(k, None)
             gc.collect()
             st.rerun()
         st.caption("Use this before uploading a completely new report set if the app becomes slow.")
@@ -2238,17 +1849,15 @@ def graph_display_controls():
         size = int(st.number_input("Custom font size", min_value=8, max_value=30, value=12, step=1, key="graph_custom_font_size")) if preset == "Custom" else int(preset.split()[0])
 
         with st.expander("Legend Box Controls", expanded=False):
-            box_preset = st.selectbox("Legend box preset", ["Horizontal rectangle", "Vertical rectangle", "Compact square", "Wide rectangle", "Custom"], index=0, key="legend_box_preset")
-            position_preset = st.selectbox("Legend position", ["Bottom center", "Top center", "Right", "Left", "Custom"], index=0, key="legend_position_preset")
-            custom_box_disabled = box_preset != "Custom"
-            custom_pos_disabled = position_preset != "Custom"
-            st.radio("Legend orientation", ["Horizontal", "Vertical"], horizontal=True, key="legend_orientation", disabled=custom_box_disabled)
+            bp = st.selectbox("Legend box preset", ["Horizontal rectangle", "Vertical rectangle", "Compact square", "Wide rectangle", "Custom"], index=0, key="legend_box_preset")
+            pp = st.selectbox("Legend position", ["Bottom center", "Top center", "Right", "Left", "Custom"], index=0, key="legend_position_preset")
+            st.radio("Legend orientation", ["Horizontal", "Vertical"], horizontal=True, key="legend_orientation", disabled=(bp != "Custom"))
             c1, c2 = st.columns(2)
-            c1.number_input("Custom X", min_value=-1.0, max_value=2.0, value=0.5, step=0.05, key="legend_custom_x", disabled=custom_pos_disabled)
-            c2.number_input("Custom Y", min_value=-1.0, max_value=2.0, value=-0.20, step=0.05, key="legend_custom_y", disabled=custom_pos_disabled)
+            c1.number_input("Custom X", min_value=-1.0, max_value=2.0, value=0.5, step=0.05, key="legend_custom_x", disabled=(pp != "Custom"))
+            c2.number_input("Custom Y", min_value=-1.0, max_value=2.0, value=-0.20, step=0.05, key="legend_custom_y", disabled=(pp != "Custom"))
             s1, s2 = st.columns(2)
-            s1.number_input("Box width (px)", min_value=80, max_value=1200, value=520, step=20, key="legend_box_width", disabled=custom_box_disabled)
-            s2.number_input("Box height (%)", min_value=10, max_value=100, value=35, step=5, key="legend_box_height_percent", disabled=custom_box_disabled)
+            s1.number_input("Box width (px)", min_value=80, max_value=1200, value=520, step=20, key="legend_box_width", disabled=(bp != "Custom"))
+            s2.number_input("Box height (%)", min_value=10, max_value=100, value=35, step=5, key="legend_box_height_percent", disabled=(bp != "Custom"))
             st1, st2 = st.columns(2)
             st1.number_input("Border width", min_value=0.0, max_value=10.0, value=1.0, step=0.5, key="legend_border_width")
             st2.number_input("Legend font size", min_value=8, max_value=30, value=12, step=1, key="legend_font_size")
@@ -2261,114 +1870,82 @@ def graph_display_controls():
 
 
 def create_editable_interactive_html(figure):
-    html_figure = go.Figure(figure)
-    html_figure.update_xaxes(rangeslider={"visible": False}, fixedrange=False)
-    html_figure.update_yaxes(fixedrange=False)
-    apply_graph_style(html_figure, html_figure.layout.font.family or "Times New Roman", html_figure.layout.font.size or 12)
-    config = {
-        "editable": True,
+    hf = go.Figure(figure)
+    hf.update_xaxes(rangeslider={"visible": False}, fixedrange=False)
+    hf.update_yaxes(fixedrange=False)
+    apply_graph_style(hf, hf.layout.font.family or "Times New Roman", hf.layout.font.size or 12)
+    cfg = {
+        "editable": True, "displaylogo": False, "scrollZoom": True, "responsive": True,
         "edits": {"annotationPosition": True, "annotationText": True, "axisTitleText": True, "legendPosition": True, "legendText": True, "shapePosition": True, "titleText": True},
-        "displaylogo": False, "scrollZoom": True, "responsive": True,
         "toImageButtonOptions": {"format": "png", "scale": 2},
     }
-    html = pio.to_html(html_figure, include_plotlyjs=True, full_html=True, config=config, div_id="editable_plot")
+    html = pio.to_html(hf, include_plotlyjs=True, full_html=True, config=cfg, div_id="editable_plot")
     controls = """
 <style>
-body { margin:0; background:#fff; font-family:'Times New Roman',serif; }
-#graph_editor_panel { margin:10px auto; padding:10px 12px; width:calc(100% - 44px); border:1.5px solid #000; background:#f7f7f7; box-sizing:border-box; display:flex; flex-wrap:wrap; gap:8px 12px; align-items:end; }
-#graph_editor_panel label { font-weight:bold; font-size:12px; }
-#graph_editor_panel input,#graph_editor_panel select,#graph_editor_panel button { font-family:inherit; font-size:12px; padding:4px 6px; }
-#editable_plot { margin:10px 20px 20px 20px; border:2px solid #000; box-sizing:border-box; }
-.editor_field { display:flex; flex-direction:column; gap:2px; }
-.grid_option { display:flex; align-items:center; gap:5px; padding-bottom:5px; }
-.legend_controls { border-left:3px solid #555; padding-left:10px; display:flex; flex-wrap:wrap; gap:8px 12px; align-items:end; }
+body{margin:0;background:#fff;font-family:'Times New Roman',serif}
+#graph_editor_panel{margin:10px auto;padding:10px 12px;width:calc(100% - 44px);border:1.5px solid #000;background:#f7f7f7;box-sizing:border-box;display:flex;flex-wrap:wrap;gap:8px 12px;align-items:end}
+#graph_editor_panel label{font-weight:bold;font-size:12px}
+#graph_editor_panel input,#graph_editor_panel select,#graph_editor_panel button{font-family:inherit;font-size:12px;padding:4px 6px}
+#editable_plot{margin:10px 20px 20px 20px;border:2px solid #000;box-sizing:border-box}
+.ef{display:flex;flex-direction:column;gap:2px}.go{display:flex;align-items:center;gap:5px;padding-bottom:5px}
+.lc{border-left:3px solid #555;padding-left:10px;display:flex;flex-wrap:wrap;gap:8px 12px;align-items:end}
 </style>
 <div id="graph_editor_panel">
-<div class="editor_field"><label>X minimum</label><input id="x_min" type="number" step="any"></div>
-<div class="editor_field"><label>X maximum</label><input id="x_max" type="number" step="any"></div>
-<div class="editor_field"><label>Y minimum</label><input id="y_min" type="number" step="any"></div>
-<div class="editor_field"><label>Y maximum</label><input id="y_max" type="number" step="any"></div>
-<div class="editor_field"><label>Font</label><select id="font_family"><option>Times New Roman</option><option>Arial</option><option>Calibri</option><option>Georgia</option></select></div>
-<div class="editor_field"><label>Font size</label><input id="font_size" type="number" min="8" max="40" value="12"></div>
-<div class="grid_option"><input id="chart_title_bold" type="checkbox"><label for="chart_title_bold">Bold chart title</label></div>
-<div class="grid_option"><input id="axis_titles_bold" type="checkbox"><label for="axis_titles_bold">Bold axis titles</label></div>
-<div class="grid_option"><input id="axis_numbers_bold" type="checkbox"><label for="axis_numbers_bold">Bold axis numbers</label></div>
-<div class="grid_option"><input id="x_grid" type="checkbox" checked><label for="x_grid">X-axis gridlines</label></div>
-<div class="grid_option"><input id="y_grid" type="checkbox" checked><label for="y_grid">Y-axis gridlines</label></div>
-<div class="grid_option"><input id="y2_grid" type="checkbox"><label for="y2_grid">Secondary Y-axis gridlines</label></div>
-<div class="legend_controls">
-<div class="editor_field"><label>Legend shape</label><select id="legend_shape"><option>Horizontal rectangle</option><option>Vertical rectangle</option><option>Compact square</option><option>Wide rectangle</option><option>Custom</option></select></div>
-<div class="editor_field"><label>Orientation</label><select id="legend_orientation"><option value="h">Horizontal</option><option value="v">Vertical</option></select></div>
-<div class="editor_field"><label>Legend X</label><input id="legend_x" type="number" step="0.05" value="0.5"></div>
-<div class="editor_field"><label>Legend Y</label><input id="legend_y" type="number" step="0.05" value="-0.2"></div>
-<div class="editor_field"><label>Width (px)</label><input id="legend_width" type="number" min="80" max="1200" value="520"></div>
-<div class="editor_field"><label>Height (%)</label><input id="legend_height" type="number" min="10" max="100" value="35"></div>
-<div class="editor_field"><label>Legend font</label><input id="legend_font_size" type="number" min="8" max="40" value="12"></div>
-<div class="editor_field"><label>Border width</label><input id="legend_border_width" type="number" min="0" max="10" step="0.5" value="1"></div>
-<div class="editor_field"><label>Background</label><input id="legend_bg" type="color" value="#ffffff"></div>
-<div class="editor_field"><label>Opacity</label><input id="legend_bg_opacity" type="number" min="0" max="1" step="0.05" value="0.90"></div>
-<div class="editor_field"><label>Border</label><input id="legend_border" type="color" value="#000000"></div>
-<div class="grid_option"><input id="legend_show" type="checkbox" checked><label for="legend_show">Show legend</label></div>
+<div class="ef"><label>X min</label><input id="x_min" type="number" step="any"></div>
+<div class="ef"><label>X max</label><input id="x_max" type="number" step="any"></div>
+<div class="ef"><label>Y min</label><input id="y_min" type="number" step="any"></div>
+<div class="ef"><label>Y max</label><input id="y_max" type="number" step="any"></div>
+<div class="ef"><label>Font</label><select id="font_family"><option>Times New Roman</option><option>Arial</option><option>Calibri</option><option>Georgia</option></select></div>
+<div class="ef"><label>Font size</label><input id="font_size" type="number" min="8" max="40" value="12"></div>
+<div class="go"><input id="chart_title_bold" type="checkbox"><label for="chart_title_bold">Bold title</label></div>
+<div class="go"><input id="axis_titles_bold" type="checkbox"><label for="axis_titles_bold">Bold axis titles</label></div>
+<div class="go"><input id="axis_numbers_bold" type="checkbox"><label for="axis_numbers_bold">Bold ticks</label></div>
+<div class="go"><input id="x_grid" type="checkbox" checked><label for="x_grid">X grid</label></div>
+<div class="go"><input id="y_grid" type="checkbox" checked><label for="y_grid">Y grid</label></div>
+<div class="go"><input id="y2_grid" type="checkbox"><label for="y2_grid">Y2 grid</label></div>
+<div class="lc">
+<div class="ef"><label>Legend shape</label><select id="legend_shape"><option>Horizontal rectangle</option><option>Vertical rectangle</option><option>Compact square</option><option>Wide rectangle</option><option>Custom</option></select></div>
+<div class="ef"><label>Orientation</label><select id="legend_orientation"><option value="h">Horizontal</option><option value="v">Vertical</option></select></div>
+<div class="ef"><label>Legend X</label><input id="legend_x" type="number" step="0.05" value="0.5"></div>
+<div class="ef"><label>Legend Y</label><input id="legend_y" type="number" step="0.05" value="-0.2"></div>
+<div class="ef"><label>Width(px)</label><input id="legend_width" type="number" min="80" max="1200" value="520"></div>
+<div class="ef"><label>Height(%)</label><input id="legend_height" type="number" min="10" max="100" value="35"></div>
+<div class="ef"><label>Legend font</label><input id="legend_font_size" type="number" min="8" max="40" value="12"></div>
+<div class="ef"><label>Border w</label><input id="legend_border_width" type="number" min="0" max="10" step="0.5" value="1"></div>
+<div class="ef"><label>Bg</label><input id="legend_bg" type="color" value="#ffffff"></div>
+<div class="ef"><label>Opacity</label><input id="legend_bg_opacity" type="number" min="0" max="1" step="0.05" value="0.90"></div>
+<div class="ef"><label>Border</label><input id="legend_border" type="color" value="#000000"></div>
+<div class="go"><input id="legend_show" type="checkbox" checked><label for="legend_show">Show legend</label></div>
 <button id="apply_legend_settings">Apply legend</button><button id="reset_legend_settings">Reset legend</button>
 </div>
-<button id="apply_graph_settings">Apply axes, font and bold</button><button id="auto_scale">Auto scale</button>
-<span><b>Tip:</b> drag the title, legend and annotations directly in the graph.</span>
+<button id="apply_graph_settings">Apply axes/font</button><button id="auto_scale">Auto scale</button>
 </div>
 <script>
 window.addEventListener('load',function(){
- const plot=document.getElementById('editable_plot'),layout=plot.layout||{};
- const xr=layout.xaxis&&layout.xaxis.range?layout.xaxis.range:[],yr=layout.yaxis&&layout.yaxis.range?layout.yaxis.range:[];
- if(xr.length===2){x_min.value=xr[0];x_max.value=xr[1];} if(yr.length===2){y_min.value=yr[0];y_max.value=yr[1];}
- if(layout.font&&layout.font.family)font_family.value=layout.font.family; if(layout.font&&layout.font.size)font_size.value=layout.font.size;
- const fontIsBold=function(font){ if(!font)return false; const w=font.weight; return w==='bold'||w===700||w==='700'||w===800||w===900; };
- const parseColorWithAlpha=function(val,fallbackHex,fallbackAlpha){
-  if(!val)return{hex:fallbackHex,alpha:fallbackAlpha};
-  const s=String(val).trim();
-  if(/^#[0-9a-f]{6}$/i.test(s))return{hex:s.toLowerCase(),alpha:1};
-  const m=s.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9.]+))?\s*\)/i);
-  if(m){const toHex=function(n){return Math.max(0,Math.min(255,parseInt(n,10))).toString(16).padStart(2,'0');};return{hex:'#'+toHex(m[1])+toHex(m[2])+toHex(m[3]),alpha:m[4]!==undefined?parseFloat(m[4]):1};}
-  return{hex:fallbackHex,alpha:fallbackAlpha};
- };
- const hexToRgba=function(hex,alpha){
-  const clean=String(hex||'#ffffff').replace('#','');
-  const r=parseInt(clean.slice(0,2),16),g=parseInt(clean.slice(2,4),16),b=parseInt(clean.slice(4,6),16),a=Math.max(0,Math.min(1,Number.isNaN(alpha)?0.9:alpha));
-  return 'rgba('+(Number.isNaN(r)?255:r)+','+(Number.isNaN(g)?255:g)+','+(Number.isNaN(b)?255:b)+','+a.toFixed(3)+')';
- };
- chart_title_bold.checked=fontIsBold(layout.title&&layout.title.font);
- axis_titles_bold.checked=fontIsBold(layout.xaxis&&layout.xaxis.title&&layout.xaxis.title.font)||fontIsBold(layout.yaxis&&layout.yaxis.title&&layout.yaxis.title.font);
- axis_numbers_bold.checked=fontIsBold(layout.xaxis&&layout.xaxis.tickfont)||fontIsBold(layout.yaxis&&layout.yaxis.tickfont);
- x_grid.checked=!(layout.xaxis&&layout.xaxis.showgrid===false); y_grid.checked=!(layout.yaxis&&layout.yaxis.showgrid===false); y2_grid.checked=!!(layout.yaxis2&&layout.yaxis2.showgrid===true);
- if(!(layout.yaxis2)){y2_grid.disabled=true;y2_grid.parentElement.style.opacity='0.5';}
- const lg=layout.legend||{};
- legend_orientation.value=lg.orientation||'h'; legend_x.value=(lg.x===undefined?0.5:lg.x); legend_y.value=(lg.y===undefined?-0.2:lg.y);
- legend_font_size.value=(lg.font&&lg.font.size)||12; legend_border_width.value=(lg.borderwidth===undefined?1:lg.borderwidth);
- legend_show.checked=(layout.showlegend!==false); legend_height.value=Math.round((lg.maxheight||0.35)*100); legend_width.value=(lg.entrywidth||170)*3;
- const bgParsed=parseColorWithAlpha(lg.bgcolor,'#ffffff',0.9); legend_bg.value=bgParsed.hex; legend_bg_opacity.value=bgParsed.alpha.toFixed(2);
- legend_border.value=parseColorWithAlpha(lg.bordercolor,'#000000',1).hex;
- const legendPresets={'Horizontal rectangle':['h',520,35],'Vertical rectangle':['v',240,70],'Compact square':['v',260,45],'Wide rectangle':['h',900,28]};
- legend_shape.onchange=function(){const p=legendPresets[legend_shape.value];if(p){legend_orientation.value=p[0];legend_width.value=p[1];legend_height.value=p[2];}};
- apply_legend_settings.onclick=function(){
-  const orient=legend_orientation.value,w=Math.max(80,parseInt(legend_width.value||'520')),h=Math.max(10,Math.min(100,parseInt(legend_height.value||'35'))),lx=parseFloat(legend_x.value),ly=parseFloat(legend_y.value),lfs=parseInt(legend_font_size.value||'12'),bw=parseFloat(legend_border_width.value||'0'),op=parseFloat(legend_bg_opacity.value);
-  const u={'showlegend':legend_show.checked,'legend.orientation':orient,'legend.x':Number.isNaN(lx)?0.5:lx,'legend.y':Number.isNaN(ly)?-0.2:ly,'legend.xanchor':'center','legend.yanchor':'top','legend.font.size':lfs,'legend.bgcolor':hexToRgba(legend_bg.value,op),'legend.bordercolor':legend_border.value,'legend.borderwidth':bw,'legend.maxheight':h/100,'legend.itemsizing':'constant'};
-  if(orient==='h'){u['legend.entrywidth']=Math.max(40,Math.round(w/3));u['legend.entrywidthmode']='pixels';}
-  Plotly.relayout(plot,u);
- };
- reset_legend_settings.onclick=function(){
-  legend_shape.value='Horizontal rectangle';legend_orientation.value='h';legend_x.value='0.5';legend_y.value='-0.2';legend_width.value='520';legend_height.value='35';legend_font_size.value='12';legend_border_width.value='1';legend_bg.value='#ffffff';legend_bg_opacity.value='0.90';legend_border.value='#000000';legend_show.checked=true;apply_legend_settings.click();
- };
- apply_graph_settings.onclick=function(){
-  const xmin=parseFloat(x_min.value),xmax=parseFloat(x_max.value),ymin=parseFloat(y_min.value),ymax=parseFloat(y_max.value),family=font_family.value,size=parseInt(font_size.value||'12');
-  const tw=chart_title_bold.checked?700:400,atw=axis_titles_bold.checked?700:400,anw=axis_numbers_bold.checked?700:400;
-  const u={'font.family':family,'font.size':size,'title.font.family':family,'title.font.size':size,'title.font.weight':tw,'legend.font.family':family,'xaxis.tickfont.family':family,'xaxis.tickfont.size':size,'xaxis.tickfont.weight':anw,'xaxis.title.font.family':family,'xaxis.title.font.size':size,'xaxis.title.font.weight':atw,'yaxis.tickfont.family':family,'yaxis.tickfont.size':size,'yaxis.tickfont.weight':anw,'yaxis.title.font.family':family,'yaxis.title.font.size':size,'yaxis.title.font.weight':atw,'xaxis.showgrid':x_grid.checked,'yaxis.showgrid':y_grid.checked};
-  if(layout.yaxis2){u['yaxis2.showgrid']=y2_grid.checked;u['yaxis2.tickfont.family']=family;u['yaxis2.tickfont.size']=size;u['yaxis2.tickfont.weight']=anw;u['yaxis2.title.font.family']=family;u['yaxis2.title.font.size']=size;u['yaxis2.title.font.weight']=atw;}
-  if(!Number.isNaN(xmin)&&!Number.isNaN(xmax)&&xmin<xmax)u['xaxis.range']=[xmin,xmax]; if(!Number.isNaN(ymin)&&!Number.isNaN(ymax)&&ymin<ymax)u['yaxis.range']=[ymin,ymax]; Plotly.relayout(plot,u);
- };
- auto_scale.onclick=function(){Plotly.relayout(plot,{'xaxis.autorange':true,'yaxis.autorange':true});x_min.value='';x_max.value='';y_min.value='';y_max.value='';};
+ const plot=document.getElementById('editable_plot'),L=plot.layout||{};
+ const xr=L.xaxis&&L.xaxis.range?L.xaxis.range:[],yr=L.yaxis&&L.yaxis.range?L.yaxis.range:[];
+ if(xr.length===2){x_min.value=xr[0];x_max.value=xr[1];}if(yr.length===2){y_min.value=yr[0];y_max.value=yr[1];}
+ if(L.font&&L.font.family)font_family.value=L.font.family;if(L.font&&L.font.size)font_size.value=L.font.size;
+ const isB=f=>!!(f&&(f.weight==='bold'||Number(f.weight)>=700));
+ const parseC=(v,fh,fa)=>{if(!v)return{hex:fh,a:fa};const s=String(v).trim();if(/^#[0-9a-f]{6}$/i.test(s))return{hex:s.toLowerCase(),a:1};const m=s.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9.]+))?\s*\)/i);if(m){const h=n=>Math.max(0,Math.min(255,parseInt(n,10))).toString(16).padStart(2,'0');return{hex:'#'+h(m[1])+h(m[2])+h(m[3]),a:m[4]!==undefined?parseFloat(m[4]):1};}return{hex:fh,a:fa};};
+ const toRgba=(hex,a)=>{const c=String(hex||'#ffffff').replace('#',''),r=parseInt(c.slice(0,2),16),g=parseInt(c.slice(2,4),16),b=parseInt(c.slice(4,6),16),op=Math.max(0,Math.min(1,Number.isNaN(a)?0.9:a));return 'rgba('+(Number.isNaN(r)?255:r)+','+(Number.isNaN(g)?255:g)+','+(Number.isNaN(b)?255:b)+','+op.toFixed(3)+')';};
+ chart_title_bold.checked=isB(L.title&&L.title.font);axis_titles_bold.checked=isB(L.xaxis&&L.xaxis.title&&L.xaxis.title.font);axis_numbers_bold.checked=isB(L.xaxis&&L.xaxis.tickfont);
+ x_grid.checked=!(L.xaxis&&L.xaxis.showgrid===false);y_grid.checked=!(L.yaxis&&L.yaxis.showgrid===false);y2_grid.checked=!!(L.yaxis2&&L.yaxis2.showgrid===true);
+ if(!L.yaxis2){y2_grid.disabled=true;y2_grid.parentElement.style.opacity='0.5';}
+ const lg=L.legend||{};legend_orientation.value=lg.orientation||'h';legend_x.value=(lg.x===undefined?0.5:lg.x);legend_y.value=(lg.y===undefined?-0.2:lg.y);
+ legend_font_size.value=(lg.font&&lg.font.size)||12;legend_border_width.value=(lg.borderwidth===undefined?1:lg.borderwidth);legend_show.checked=(L.showlegend!==false);
+ legend_height.value=Math.round((lg.maxheight||0.35)*100);legend_width.value=(lg.entrywidth||170)*3;
+ const bg=parseC(lg.bgcolor,'#ffffff',0.9);legend_bg.value=bg.hex;legend_bg_opacity.value=bg.a.toFixed(2);legend_border.value=parseC(lg.bordercolor,'#000000',1).hex;
+ const P={'Horizontal rectangle':['h',520,35],'Vertical rectangle':['v',240,70],'Compact square':['v',260,45],'Wide rectangle':['h',900,28]};
+ legend_shape.onchange=()=>{const p=P[legend_shape.value];if(p){legend_orientation.value=p[0];legend_width.value=p[1];legend_height.value=p[2];}};
+ apply_legend_settings.onclick=()=>{const o=legend_orientation.value,w=Math.max(80,parseInt(legend_width.value||'520')),h=Math.max(10,Math.min(100,parseInt(legend_height.value||'35'))),lx=parseFloat(legend_x.value),ly=parseFloat(legend_y.value),u={'showlegend':legend_show.checked,'legend.orientation':o,'legend.x':Number.isNaN(lx)?0.5:lx,'legend.y':Number.isNaN(ly)?-0.2:ly,'legend.xanchor':'center','legend.yanchor':'top','legend.font.size':parseInt(legend_font_size.value||'12'),'legend.bgcolor':toRgba(legend_bg.value,parseFloat(legend_bg_opacity.value)),'legend.bordercolor':legend_border.value,'legend.borderwidth':parseFloat(legend_border_width.value||'0'),'legend.maxheight':h/100,'legend.itemsizing':'constant'};if(o==='h'){u['legend.entrywidth']=Math.max(40,Math.round(w/3));u['legend.entrywidthmode']='pixels';}Plotly.relayout(plot,u);};
+ reset_legend_settings.onclick=()=>{legend_shape.value='Horizontal rectangle';legend_orientation.value='h';legend_x.value='0.5';legend_y.value='-0.2';legend_width.value='520';legend_height.value='35';legend_font_size.value='12';legend_border_width.value='1';legend_bg.value='#ffffff';legend_bg_opacity.value='0.90';legend_border.value='#000000';legend_show.checked=true;apply_legend_settings.click();};
+ apply_graph_settings.onclick=()=>{const xmin=parseFloat(x_min.value),xmax=parseFloat(x_max.value),ymin=parseFloat(y_min.value),ymax=parseFloat(y_max.value),f=font_family.value,s=parseInt(font_size.value||'12'),tw=chart_title_bold.checked?700:400,atw=axis_titles_bold.checked?700:400,anw=axis_numbers_bold.checked?700:400;const u={'font.family':f,'font.size':s,'title.font.family':f,'title.font.size':s,'title.font.weight':tw,'legend.font.family':f,'xaxis.tickfont.family':f,'xaxis.tickfont.size':s,'xaxis.tickfont.weight':anw,'xaxis.title.font.family':f,'xaxis.title.font.size':s,'xaxis.title.font.weight':atw,'yaxis.tickfont.family':f,'yaxis.tickfont.size':s,'yaxis.tickfont.weight':anw,'yaxis.title.font.family':f,'yaxis.title.font.size':s,'yaxis.title.font.weight':atw,'xaxis.showgrid':x_grid.checked,'yaxis.showgrid':y_grid.checked};if(L.yaxis2){u['yaxis2.showgrid']=y2_grid.checked;u['yaxis2.tickfont.family']=f;u['yaxis2.tickfont.size':s,'yaxis2.tickfont.weight']=anw;u['yaxis2.title.font.family']=f;u['yaxis2.title.font.size']=s;u['yaxis2.title.font.weight']=atw;}if(!Number.isNaN(xmin)&&!Number.isNaN(xmax)&&xmin<xmax)u['xaxis.range']=[xmin,xmax];if(!Number.isNaN(ymin)&&!Number.isNaN(ymax)&&ymin<ymax)u['yaxis.range']=[ymin,ymax];Plotly.relayout(plot,u);};
+ auto_scale.onclick=()=>{Plotly.relayout(plot,{'xaxis.autorange':true,'yaxis.autorange':true});x_min.value='';x_max.value='';y_min.value='';y_max.value='';};
 });
 </script>
 """
-    injected = re.sub(r"<body[^>]*>", lambda m: m.group(0) + controls, html, count=1, flags=re.IGNORECASE)
-    return injected.encode("utf-8")
+    return re.sub(r"<body[^>]*>", lambda m: m.group(0) + controls, html, count=1, flags=re.IGNORECASE).encode("utf-8")
 
 
 def _write_styled_sheet(writer, frame, sheet_name):
@@ -2382,48 +1959,39 @@ def _write_styled_sheet(writer, frame, sheet_name):
         for cell in ws[1]:
             cell.font = cell.font.copy(bold=True, color="FFFFFF")
             cell.fill = cell.fill.copy(fill_type="solid", fgColor="1F4E78")
-
     sample = frame.head(EXCEL_WIDTH_SAMPLE_ROWS)
     for col_idx, col_name in enumerate(frame.columns, start=1):
-        header_len = len(str(col_name))
         data_len = int(sample[col_name].astype(str).str.len().max()) if not sample.empty else 0
-        ws.column_dimensions[ws.cell(row=1, column=col_idx).column_letter].width = min(max(header_len, data_len) + 2, 40)
+        ws.column_dimensions[ws.cell(row=1, column=col_idx).column_letter].width = min(max(len(str(col_name)), data_len) + 2, 40)
 
 
-def make_excel(
-    batch, overview, summaries, settings, datalog, diagnostics, rejected,
-    process_ranges, wetting_rise_table, mixing_pressure_table,
-    blending_pressure_table, premix_prepared, premix_blocks, premix_pairs,
-    premix_prediction, premix_summary,
-    premix_updated_prepared, premix_updated_blocks, premix_updated_pairs,
-    premix_updated_prediction, premix_updated_summary,
-    premix_attempt_comparison, premix_summary_comparison,
-):
+def result_to_excel(result):
     output = io.BytesIO()
+    datalog = result["datalog"]
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         sheets = [
-            ("Batch Details", pd.DataFrame([batch])),
-            ("Process Overview", overview),
-            ("Process Summary", summaries),
-            ("Recipe Settings", settings),
-            ("Process Page Ranges", process_ranges),
-            ("Wetting Rise Time", wetting_rise_table),
-            ("Mixing Max Pressure", mixing_pressure_table),
-            ("Blending Max Pressure", blending_pressure_table),
-            ("Premix Calculated Datalog", premix_prepared),
-            ("Premix Direction Blocks", premix_blocks),
-            ("Premix Bidirectional", premix_pairs),
-            ("Premix Prediction", premix_prediction),
-            ("Premix Volume Summary", premix_summary),
-            ("Premix Upd Calculated Datalog", premix_updated_prepared),
-            ("Premix Upd Direction Blocks", premix_updated_blocks),
-            ("Premix Upd Bidirectional", premix_updated_pairs),
-            ("Premix Upd Prediction", premix_updated_prediction),
-            ("Premix Upd Volume Summary", premix_updated_summary),
-            ("Premix Diff Attempts", premix_attempt_comparison),
-            ("Premix Diff Summary", premix_summary_comparison),
-            ("Datalog Diagnostics", diagnostics),
-            ("Rejected Rows", rejected),
+            ("Batch Details", pd.DataFrame([result["batch"]])),
+            ("Process Overview", result["overview"]),
+            ("Process Summary", result["summaries"]),
+            ("Recipe Settings", result["settings"]),
+            ("Process Page Ranges", result["process_ranges"]),
+            ("Wetting Rise Time", result["wetting_rise_table"]),
+            ("Mixing Max Pressure", result["mixing_pressure_table"]),
+            ("Blending Max Pressure", result["blending_pressure_table"]),
+            ("Premix Calculated Datalog", result["premix_prepared"]),
+            ("Premix Direction Blocks", result["premix_blocks"]),
+            ("Premix Bidirectional", result["premix_pairs"]),
+            ("Premix Prediction", result["premix_prediction"]),
+            ("Premix Volume Summary", result["premix_summary"]),
+            ("Premix Upd Calculated Datalog", result["premix_updated_prepared"]),
+            ("Premix Upd Direction Blocks", result["premix_updated_blocks"]),
+            ("Premix Upd Bidirectional", result["premix_updated_pairs"]),
+            ("Premix Upd Prediction", result["premix_updated_prediction"]),
+            ("Premix Upd Volume Summary", result["premix_updated_summary"]),
+            ("Premix Diff Attempts", result["premix_attempt_comparison"]),
+            ("Premix Diff Summary", result["premix_summary_comparison"]),
+            ("Datalog Diagnostics", result["diagnostics"]),
+            ("Rejected Rows", result["rejected_rows"]),
         ]
         for stage in STAGES:
             sheets.append((f"{stage.title()} Datalog", datalog[datalog["Stage"].eq(stage)] if not datalog.empty else pd.DataFrame()))
@@ -2438,238 +2006,204 @@ def process_uploaded_report(file_name, pdf_bytes, schema_version, extraction_eng
     overall_start = time.perf_counter()
     stage_timings = []
 
-    def record_timing(stage_name, stage_start, details=""):
-        elapsed = time.perf_counter() - stage_start
+    def record(name, t0, details=""):
+        dt = time.perf_counter() - t0
         stage_timings.append({
-            "Processing Stage": stage_name, "Elapsed Time (s)": round(elapsed, 3),
-            "Elapsed Time": f"{elapsed / 60:.2f} min" if elapsed >= 60 else f"{elapsed:.2f} sec",
+            "Processing Stage": name, "Elapsed Time (s)": round(dt, 3),
+            "Elapsed Time": f"{dt / 60:.2f} min" if dt >= 60 else f"{dt:.2f} sec",
             "Details": details,
         })
 
-    stage_start = time.perf_counter()
+    t0 = time.perf_counter()
     pages = extract_pages(pdf_bytes, extraction_engine)
     page_count = len(pages)
-    record_timing("PDF text extraction", stage_start, f"{page_count:,} pages | {extraction_engine}")
+    record("PDF text extraction", t0, f"{page_count:,} pages | {extraction_engine}")
 
-    stage_start = time.perf_counter()
+    t0 = time.perf_counter()
     batch = parse_batch_details(pages)
     overview = parse_process_overview(pages)
     summaries = parse_process_summaries(pages)
     settings = parse_recipe_settings(pages, summaries)
-    premixing_recipe_values = get_premixing_recipe_values(settings)
-    record_timing("Report headers and recipe settings", stage_start, f"{len(summaries):,} process runs | {len(settings):,} settings")
+    recipe = get_premixing_recipe_values(settings)
+    record("Report headers and recipe settings", t0, f"{len(summaries):,} runs | {len(settings):,} settings")
 
-    stage_start = time.perf_counter()
+    t0 = time.perf_counter()
     datalog, diagnostics, rejected_rows, process_ranges = parse_datalogs(pages, summaries)
     del pages
-    record_timing("Datalog extraction", stage_start, f"{len(datalog):,} rows | {len(rejected_rows):,} rejected")
+    record("Datalog extraction", t0, f"{len(datalog):,} rows | {len(rejected_rows):,} rejected")
 
-    stage_start = time.perf_counter()
-    wetting_data = datalog[datalog["Stage"].eq("WETTING")].copy() if not datalog.empty else pd.DataFrame()
-    wetting_rise_table = build_wetting_rise_time_table(wetting_data)
-    record_timing("Wetting calculations", stage_start, f"{len(wetting_data):,} input rows | {len(wetting_rise_table):,} results")
+    t0 = time.perf_counter()
+    wdata = datalog[datalog["Stage"].eq("WETTING")].copy() if not datalog.empty else pd.DataFrame()
+    wetting_rise_table = build_wetting_rise_time_table(wdata)
+    record("Wetting calculations", t0, f"{len(wdata):,} rows | {len(wetting_rise_table):,} results")
 
-    stage_start = time.perf_counter()
-    mixing_data = datalog[datalog["Stage"].eq("MIXING")].copy() if not datalog.empty else pd.DataFrame()
-    mixing_pressure_table = build_mixing_max_pressure_table(assign_mixing_runs_from_summaries(mixing_data, summaries))
-    record_timing("Mixing calculations", stage_start, f"{len(mixing_data):,} input rows | {len(mixing_pressure_table):,} cycle results")
+    t0 = time.perf_counter()
+    mdata = datalog[datalog["Stage"].eq("MIXING")].copy() if not datalog.empty else pd.DataFrame()
+    mixing_pressure_table = build_mixing_max_pressure_table(assign_mixing_runs_from_summaries(mdata, summaries))
+    record("Mixing calculations", t0, f"{len(mdata):,} rows | {len(mixing_pressure_table):,} cycles")
 
-    stage_start = time.perf_counter()
-    blending_data = datalog[datalog["Stage"].eq("BLENDING")].copy() if not datalog.empty else pd.DataFrame()
-    blending_pressure_table = build_blending_max_pressure_table(blending_data)
-    record_timing("Blending calculations", stage_start, f"{len(blending_data):,} input rows | {len(blending_pressure_table):,} cycle results")
+    t0 = time.perf_counter()
+    bdata = datalog[datalog["Stage"].eq("BLENDING")].copy() if not datalog.empty else pd.DataFrame()
+    blending_pressure_table = build_blending_max_pressure_table(bdata)
+    record("Blending calculations", t0, f"{len(bdata):,} rows | {len(blending_pressure_table):,} cycles")
 
-    premixing_data = datalog[datalog["Stage"].eq("PREMIXING")].copy() if not datalog.empty else pd.DataFrame()
+    pdata = datalog[datalog["Stage"].eq("PREMIXING")].copy() if not datalog.empty else pd.DataFrame()
 
     # 1) Present Premixing pipeline
-    stage_start = time.perf_counter()
-    premix_prepared = prepare_premixing_engineering_data(premixing_data)
+    t0 = time.perf_counter()
+    premix_prepared = prepare_premixing_engineering_data(pdata)
     premix_blocks = summarize_premixing_directional_blocks(premix_prepared)
     premix_pairs = pair_premixing_bidirectional_attempts(premix_blocks)
     premix_prediction = reverse_predict_premixing_volume_step(
-        premix_pairs, premixing_recipe_values["volume_step_ml"],
-        premixing_recipe_values["pressure_step_bar"], premixing_recipe_values["repeat_cycles"],
+        premix_pairs, recipe["volume_step_ml"], recipe["pressure_step_bar"], recipe["repeat_cycles"]
     )
     if not premix_pairs.empty and not premix_prediction.empty:
         vmap = premix_prediction[["Extruder", "Run Number", "Bidirectional Attempt ID", "Volume step size (mL)", "Volume Step Rule"]].drop_duplicates(["Extruder", "Run Number", "Bidirectional Attempt ID"])
         premix_pairs = premix_pairs.merge(vmap, on=["Extruder", "Run Number", "Bidirectional Attempt ID"], how="left")
     premix_summary = build_premixing_volume_step_summary(premix_prediction)
-    record_timing("Premixing calculations (present)", stage_start, f"{len(premixing_data):,} input rows | {len(premix_prediction):,} attempts")
+    record("Premixing calculations (present)", t0, f"{len(pdata):,} rows | {len(premix_prediction):,} attempts")
 
-    # 2) Updated Appendix E PLC state-machine Premixing pipeline
-    stage_start = time.perf_counter()
-    premix_updated_prepared = prepare_premixing_engineering_data_updated(premixing_data)
-    premix_updated_blocks = summarize_premixing_directional_blocks_updated(premix_updated_prepared)
-    premix_updated_pairs = pair_premixing_bidirectional_attempts_updated(premix_updated_blocks)
-    premix_updated_pairs = attach_premixing_plc_step_flags(premix_updated_pairs, premix_updated_prepared)
-    premix_updated_prediction = reverse_predict_premixing_volume_step_updated(
-        premix_updated_pairs, premixing_recipe_values["volume_step_ml"],
-        premixing_recipe_values["pressure_step_bar"], premixing_recipe_values["repeat_cycles"],
-        profiles_by_run=premixing_recipe_values.get("profiles_by_run"),
-        initial_pressure_bar=premixing_recipe_values.get("initial_pressure_bar"),
-        max_pressure_bar=premixing_recipe_values.get("max_pressure_bar"),
+    # 2) Updated Appendix E Premixing pipeline + side-by-side diffs
+    t0 = time.perf_counter()
+    premix_upd_prepared = prepare_premixing_engineering_data_updated(pdata)
+    premix_upd_blocks = summarize_premixing_directional_blocks_updated(premix_upd_prepared)
+    premix_upd_pairs = attach_premixing_plc_step_flags(
+        pair_premixing_bidirectional_attempts_updated(premix_upd_blocks), premix_upd_prepared
     )
-    if not premix_updated_pairs.empty and not premix_updated_prediction.empty:
-        umap = premix_updated_prediction[["Extruder", "Run Number", "Bidirectional Attempt ID", "Volume step size (mL)", "Pressure Step (bar)", "Volume Step Rule"]].drop_duplicates(["Extruder", "Run Number", "Bidirectional Attempt ID"])
-        premix_updated_pairs = premix_updated_pairs.merge(umap, on=["Extruder", "Run Number", "Bidirectional Attempt ID"], how="left")
-    premix_updated_summary = build_premixing_volume_step_summary(premix_updated_prediction)
-    premix_attempt_comparison = build_premixing_attempt_comparison(premix_prediction, premix_updated_prediction)
-    premix_summary_comparison = build_premixing_summary_comparison(premix_summary, premix_updated_summary)
-    record_timing("Premixing calculations (updated + diff)", stage_start, f"{len(premix_updated_prediction):,} attempts | {len(premix_attempt_comparison):,} compared")
+    premix_upd_prediction = reverse_predict_premixing_volume_step_updated(
+        premix_upd_pairs, recipe["volume_step_ml"], recipe["pressure_step_bar"], recipe["repeat_cycles"],
+        profiles_by_run=recipe.get("profiles_by_run"),
+        initial_pressure_bar=recipe.get("initial_pressure_bar"),
+        max_pressure_bar=recipe.get("max_pressure_bar"),
+    )
+    if not premix_upd_pairs.empty and not premix_upd_prediction.empty:
+        umap = premix_upd_prediction[["Extruder", "Run Number", "Bidirectional Attempt ID", "Volume step size (mL)", "Pressure Step (bar)", "Volume Step Rule"]].drop_duplicates(["Extruder", "Run Number", "Bidirectional Attempt ID"])
+        premix_upd_pairs = premix_upd_pairs.merge(umap, on=["Extruder", "Run Number", "Bidirectional Attempt ID"], how="left")
+    premix_upd_summary = build_premixing_volume_step_summary(premix_upd_prediction)
+    premix_attempt_comparison = build_premixing_attempt_comparison(premix_prediction, premix_upd_prediction)
+    premix_summary_comparison = build_premixing_summary_comparison(premix_summary, premix_upd_summary)
+    record("Premixing calculations (updated + diff)", t0, f"{len(premix_upd_prediction):,} attempts | {len(premix_attempt_comparison):,} compared")
 
-    total_elapsed = time.perf_counter() - overall_start
+    total = time.perf_counter() - overall_start
     stage_timings.append({
-        "Processing Stage": "TOTAL PROCESSING TIME", "Elapsed Time (s)": round(total_elapsed, 3),
-        "Elapsed Time": f"{total_elapsed / 60:.2f} min" if total_elapsed >= 60 else f"{total_elapsed:.2f} sec",
+        "Processing Stage": "TOTAL PROCESSING TIME", "Elapsed Time (s)": round(total, 3),
+        "Elapsed Time": f"{total / 60:.2f} min" if total >= 60 else f"{total:.2f} sec",
         "Details": f"{page_count:,} PDF pages processed",
     })
     return {
-        "file_name": file_name, "page_count": page_count, "batch": batch,
-        "overview": overview, "summaries": summaries, "settings": settings,
-        "datalog": datalog, "diagnostics": diagnostics, "rejected_rows": rejected_rows,
-        "process_ranges": process_ranges, "wetting_rise_table": wetting_rise_table,
-        "mixing_pressure_table": mixing_pressure_table, "blending_pressure_table": blending_pressure_table,
-        "premix_prepared": premix_prepared, "premix_blocks": premix_blocks,
-        "premix_pairs": premix_pairs, "premix_prediction": premix_prediction, "premix_summary": premix_summary,
-        "premix_updated_prepared": premix_updated_prepared, "premix_updated_blocks": premix_updated_blocks,
-        "premix_updated_pairs": premix_updated_pairs, "premix_updated_prediction": premix_updated_prediction,
-        "premix_updated_summary": premix_updated_summary,
+        "file_name": file_name, "page_count": page_count, "batch": batch, "overview": overview,
+        "summaries": summaries, "settings": settings, "datalog": datalog, "diagnostics": diagnostics,
+        "rejected_rows": rejected_rows, "process_ranges": process_ranges,
+        "wetting_rise_table": wetting_rise_table, "mixing_pressure_table": mixing_pressure_table,
+        "blending_pressure_table": blending_pressure_table,
+        "premix_prepared": premix_prepared, "premix_blocks": premix_blocks, "premix_pairs": premix_pairs,
+        "premix_prediction": premix_prediction, "premix_summary": premix_summary,
+        "premix_updated_prepared": premix_upd_prepared, "premix_updated_blocks": premix_upd_blocks,
+        "premix_updated_pairs": premix_upd_pairs, "premix_updated_prediction": premix_upd_prediction,
+        "premix_updated_summary": premix_upd_summary,
         "premix_attempt_comparison": premix_attempt_comparison,
         "premix_summary_comparison": premix_summary_comparison,
-        "premixing_recipe_values": premixing_recipe_values,
-        "premixing_step_volume_ml": float(premixing_recipe_values["volume_step_ml"]),
-        "processing_timings": pd.DataFrame(stage_timings),
-        "total_processing_seconds": round(total_elapsed, 3),
+        "premixing_recipe_values": recipe, "premixing_step_volume_ml": float(recipe["volume_step_ml"]),
+        "processing_timings": pd.DataFrame(stage_timings), "total_processing_seconds": round(total, 3),
     }
 
 
-def result_to_excel(result):
-    return make_excel(
-        result["batch"], result["overview"], result["summaries"],
-        result["settings"], result["datalog"], result["diagnostics"],
-        result["rejected_rows"], result["process_ranges"],
-        result["wetting_rise_table"], result["mixing_pressure_table"],
-        result["blending_pressure_table"], result["premix_prepared"],
-        result["premix_blocks"], result["premix_pairs"],
-        result["premix_prediction"], result["premix_summary"],
-        result["premix_updated_prepared"], result["premix_updated_blocks"],
-        result["premix_updated_pairs"], result["premix_updated_prediction"],
-        result["premix_updated_summary"],
-        result["premix_attempt_comparison"], result["premix_summary_comparison"],
-    )
-
-
 def safe_output_name(value):
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(value)).strip("._")
-    return cleaned or "batch"
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", str(value)).strip("._") or "batch"
 
 
 def uploaded_report_fingerprint(uploaded_file):
     cache = st.session_state.setdefault("upload_fingerprints", {})
-    cache_key = getattr(uploaded_file, "file_id", None) or (uploaded_file.name, uploaded_file.size)
-    if cache_key not in cache:
+    key = getattr(uploaded_file, "file_id", None) or (uploaded_file.name, uploaded_file.size)
+    if key not in cache:
         digest = hashlib.sha256(uploaded_file.getvalue()).hexdigest()[:16]
-        cache[cache_key] = f"{safe_output_name(Path(uploaded_file.name).stem)}_{digest}"
-    return cache[cache_key]
+        cache[key] = f"{safe_output_name(Path(uploaded_file.name).stem)}_{digest}"
+    return cache[key]
 
 
 def main():
     if st.session_state.get("active_app_schema_version") != APP_SCHEMA_VERSION:
         st.cache_data.clear()
         st.session_state["active_app_schema_version"] = APP_SCHEMA_VERSION
-        for state_key in ("pdf_processing_status", "pdf_processing_errors", "upload_fingerprints"):
-            st.session_state.pop(state_key, None)
+        for k in ("pdf_processing_status", "pdf_processing_errors", "upload_fingerprints"):
+            st.session_state.pop(k, None)
 
     st.title("🧪 Complete Batch Process Report Extractor")
-    st.caption(
-        "Upload and analyze one or more batch-cycle PDF reports. Each file is "
-        "processed independently so a failure in one report does not stop the others."
-    )
+    st.caption("Upload and analyze batch-cycle PDF reports independently without cross-file failures.")
     graph_font_family, graph_font_size = graph_display_controls()
     style_sig = graph_style_signature(graph_font_family, graph_font_size)
 
     extraction_engine = st.selectbox(
         "PDF extraction engine",
-        options=["Fastest - Poppler pdftotext", "Ultra Fast - PyMuPDF text", "Layout - PyMuPDF words", "Compatibility - pypdf"],
+        ["Fastest - Poppler pdftotext", "Ultra Fast - PyMuPDF text", "Layout - PyMuPDF words", "Compatibility - pypdf"],
         index=0,
-        help="Fastest Poppler is recommended for very large reports. Automatically falls back to PyMuPDF if unavailable.",
     )
     if extraction_engine == "Compatibility - pypdf":
-        st.warning("Compatibility - pypdf is very slow for large reports. Prefer Poppler or PyMuPDF.")
+        st.warning("Compatibility - pypdf is slow for large reports. Prefer Poppler or PyMuPDF.")
 
     uploaded_files = st.file_uploader("Upload Batch Cycle Report PDFs", type=["pdf"], accept_multiple_files=True)
     if not uploaded_files:
         st.info("Upload one or more batch-report PDFs to begin.")
         st.stop()
     if len(uploaded_files) > MAX_UPLOAD_FILES:
-        st.error(f"Upload a maximum of {MAX_UPLOAD_FILES} PDF reports per processing run.")
+        st.error(f"Upload a maximum of {MAX_UPLOAD_FILES} PDF reports per run.")
         st.stop()
 
     st.session_state.setdefault("pdf_processing_status", {})
     st.session_state.setdefault("pdf_processing_errors", {})
 
-    inventory_rows, file_options, file_fingerprints, file_status_keys = [], {}, {}, {}
-    for file_index, uploaded_file in enumerate(uploaded_files, start=1):
-        display_label = f"{file_index:02d}. {uploaded_file.name}"
-        fingerprint = uploaded_report_fingerprint(uploaded_file)
-        status_key = f"{fingerprint}|{extraction_engine}|{APP_SCHEMA_VERSION}"
-        file_options[display_label] = uploaded_file
-        file_fingerprints[display_label] = fingerprint
-        file_status_keys[display_label] = status_key
-        inventory_rows.append({
-            "No.": file_index, "File Name": uploaded_file.name,
-            "File Size (MB)": round(uploaded_file.size / (1024 * 1024), 2),
-            "Status": st.session_state["pdf_processing_status"].get(status_key, "Ready to process"),
+    inv_rows, file_opts, file_fps, file_skeys = [], {}, {}, {}
+    for idx, uf in enumerate(uploaded_files, start=1):
+        label = f"{idx:02d}. {uf.name}"
+        fp = uploaded_report_fingerprint(uf)
+        skey = f"{fp}|{extraction_engine}|{APP_SCHEMA_VERSION}"
+        file_opts[label], file_fps[label], file_skeys[label] = uf, fp, skey
+        inv_rows.append({
+            "No.": idx, "File Name": uf.name, "File Size (MB)": round(uf.size / (1024 * 1024), 2),
+            "Status": st.session_state["pdf_processing_status"].get(skey, "Ready to process"),
         })
 
     st.markdown("### Uploaded file inventory")
-    st.dataframe(pd.DataFrame(inventory_rows), width="stretch", hide_index=True)
+    st.dataframe(pd.DataFrame(inv_rows), width="stretch", hide_index=True)
 
-    selected_label = st.selectbox("Select one PDF to process", options=list(file_options), key="selected_pdf_to_process")
-    selected_upload = file_options[selected_label]
-    selected_fingerprint = file_fingerprints[selected_label]
-    selected_status_key = file_status_keys[selected_label]
-    selected_status = st.session_state["pdf_processing_status"].get(selected_status_key, "Ready to process")
+    selected_label = st.selectbox("Select one PDF to process", list(file_opts), key="selected_pdf_to_process")
+    selected_upload = file_opts[selected_label]
+    selected_fp = file_fps[selected_label]
+    selected_skey = file_skeys[selected_label]
+    selected_status = st.session_state["pdf_processing_status"].get(selected_skey, "Ready to process")
 
-    status_col, action_col, guidance_col = st.columns([1.1, 1.1, 2.2])
-    if selected_status == "Processed":
-        status_col.success("Status: Processed")
-    elif selected_status == "Failed":
-        status_col.error("Status: Failed")
-    elif selected_status == "Processing":
-        status_col.warning("Status: Processing")
-    else:
-        status_col.info("Status: Ready")
+    scol, acol, gcol = st.columns([1.1, 1.1, 2.2])
+    {"Processed": scol.success, "Failed": scol.error, "Processing": scol.warning}.get(selected_status, scol.info)(f"Status: {selected_status}")
 
-    action_hash = hashlib.sha256(selected_status_key.encode()).hexdigest()[:12]
-    retry_requested = action_col.button("Retry Failed PDF", type="primary", width="stretch", key=f"retry_{action_hash}") if selected_status == "Failed" else False
-    process_requested = action_col.button("Process Selected Report", type="primary", width="stretch", key=f"process_{action_hash}") if selected_status != "Failed" else False
-    guidance_col.info("Only the selected PDF is processed. Switching back to an already-processed PDF restores cached results automatically.")
+    ahash = hashlib.sha256(selected_skey.encode()).hexdigest()[:12]
+    retry_req = acol.button("Retry Failed PDF", type="primary", width="stretch", key=f"retry_{ahash}") if selected_status == "Failed" else False
+    proc_req = acol.button("Process Selected Report", type="primary", width="stretch", key=f"process_{ahash}") if selected_status != "Failed" else False
+    gcol.info("Only the selected PDF is processed. Switching back to a processed PDF restores cached results automatically.")
 
-    selected_error = st.session_state["pdf_processing_errors"].get(selected_status_key)
-    if selected_status == "Failed" and selected_error:
-        st.error(f"Previous failure: {selected_error}")
+    prev_err = st.session_state["pdf_processing_errors"].get(selected_skey)
+    if selected_status == "Failed" and prev_err:
+        st.error(f"Previous failure: {prev_err}")
 
     pdf_bytes = selected_upload.getvalue()
-    selected_result_key = f"{selected_fingerprint}_{APP_SCHEMA_VERSION}_{extraction_engine}"
+    result_key = f"{selected_fp}_{APP_SCHEMA_VERSION}_{extraction_engine}"
 
-    if process_requested or retry_requested:
-        st.session_state["pdf_processing_status"][selected_status_key] = "Processing"
-        st.session_state["pdf_processing_errors"].pop(selected_status_key, None)
-        processing_progress = st.progress(10, text=f"Reading {selected_upload.name} with {extraction_engine}...")
+    if proc_req or retry_req:
+        st.session_state["pdf_processing_status"][selected_skey] = "Processing"
+        st.session_state["pdf_processing_errors"].pop(selected_skey, None)
+        prog = st.progress(10, text=f"Reading {selected_upload.name} with {extraction_engine}...")
         with st.status(f"Processing {selected_upload.name}...", expanded=True) as status:
             try:
                 selected_result = process_uploaded_report(selected_upload.name, pdf_bytes, APP_SCHEMA_VERSION, extraction_engine)
-                st.session_state["pdf_processing_status"][selected_status_key] = "Processed"
-                processing_progress.progress(100, text=f"Completed: {selected_upload.name}")
+                st.session_state["pdf_processing_status"][selected_skey] = "Processed"
+                prog.progress(100, text=f"Completed: {selected_upload.name}")
                 status.update(label=f"Completed: {selected_upload.name}", state="complete", expanded=False)
-            except Exception as error:
-                error_message = f"{type(error).__name__}: {error}"
-                st.session_state["pdf_processing_status"][selected_status_key] = "Failed"
-                st.session_state["pdf_processing_errors"][selected_status_key] = error_message
-                processing_progress.progress(100, text=f"Failed: {selected_upload.name}")
+            except Exception as err:
+                msg = f"{type(err).__name__}: {err}"
+                st.session_state["pdf_processing_status"][selected_skey] = "Failed"
+                st.session_state["pdf_processing_errors"][selected_skey] = msg
+                prog.progress(100, text=f"Failed: {selected_upload.name}")
                 status.update(label=f"Failed: {selected_upload.name}", state="error", expanded=True)
-                st.error(error_message)
+                st.error(msg)
                 gc.collect()
                 st.stop()
             finally:
@@ -2678,13 +2212,14 @@ def main():
         with st.spinner(f"Loading processed report {selected_upload.name}..."):
             try:
                 selected_result = process_uploaded_report(selected_upload.name, pdf_bytes, APP_SCHEMA_VERSION, extraction_engine)
-            except Exception as error:
-                st.session_state["pdf_processing_status"][selected_status_key] = "Failed"
-                st.session_state["pdf_processing_errors"][selected_status_key] = f"{type(error).__name__}: {error}"
-                st.error(f"{type(error).__name__}: {error}")
+            except Exception as err:
+                msg = f"{type(err).__name__}: {err}"
+                st.session_state["pdf_processing_status"][selected_skey] = "Failed"
+                st.session_state["pdf_processing_errors"][selected_skey] = msg
+                st.error(msg)
                 st.stop()
     else:
-        st.info("Click **Retry Failed PDF** to process again." if selected_status == "Failed" else "Select a PDF and click **Process Selected Report**.")
+        st.info("Click **Retry Failed PDF** to retry." if selected_status == "Failed" else "Select a PDF and click **Process Selected Report**.")
         st.stop()
 
     batch = selected_result["batch"]
@@ -2702,48 +2237,44 @@ def main():
     premix_pairs = selected_result["premix_pairs"]
     premix_prediction = selected_result["premix_prediction"]
     premix_summary = selected_result["premix_summary"]
-    premix_updated_blocks = selected_result["premix_updated_blocks"]
-    premix_updated_pairs = selected_result["premix_updated_pairs"]
-    premix_updated_prediction = selected_result["premix_updated_prediction"]
-    premix_updated_summary = selected_result["premix_updated_summary"]
-    premix_attempt_comparison = selected_result["premix_attempt_comparison"]
-    premix_summary_comparison = selected_result["premix_summary_comparison"]
-    recipe_values = selected_result["premixing_recipe_values"]
-    selected_premixing_step_volume_ml = recipe_values["volume_step_ml"]
+    premix_upd_blocks = selected_result["premix_updated_blocks"]
+    premix_upd_pairs = selected_result["premix_updated_pairs"]
+    premix_upd_prediction = selected_result["premix_updated_prediction"]
+    premix_upd_summary = selected_result["premix_updated_summary"]
+    att_comp = selected_result["premix_attempt_comparison"]
+    sum_comp = selected_result["premix_summary_comparison"]
+    recipe = selected_result["premixing_recipe_values"]
+    bn = batch.get("Batch no.") or "Batch"
 
     st.markdown("### Processed report summary")
     st.dataframe(pd.DataFrame([{
-        "File Name": selected_result["file_name"],
-        "Batch No.": batch.get("Batch no.") or "Batch number not found",
-        "PDF Pages": selected_result["page_count"],
-        "Process Runs": len(summaries), "Datalog Rows": len(datalog),
-        "Rejected Rows": len(rejected_rows),
-        "Volume Step (mL)": recipe_values["volume_step_ml"],
-        "Pressure Step (bar)": recipe_values["pressure_step_bar"],
-        "Repeat Cycles": recipe_values["repeat_cycles"],
-        "Status": "Processed",
+        "File Name": selected_result["file_name"], "Batch No.": bn,
+        "PDF Pages": selected_result["page_count"], "Process Runs": len(summaries),
+        "Datalog Rows": len(datalog), "Rejected Rows": len(rejected_rows),
+        "Volume Step (mL)": recipe["volume_step_ml"], "Pressure Step (bar)": recipe["pressure_step_bar"],
+        "Repeat Cycles": recipe["repeat_cycles"], "Status": "Processed",
     }]), width="stretch", hide_index=True)
 
     timing_table = selected_result.get("processing_timings", pd.DataFrame())
     if not timing_table.empty:
-        total_seconds = float(selected_result.get("total_processing_seconds", 0.0))
+        tot_s = float(selected_result.get("total_processing_seconds", 0.0))
         t1, t2, t3 = st.columns(3)
-        t1.metric("Total processing time", f"{total_seconds / 60:.2f} min" if total_seconds >= 60 else f"{total_seconds:.2f} sec")
-        ext_s = timing_table.loc[timing_table["Processing Stage"].eq("PDF text extraction"), "Elapsed Time (s)"]
-        dl_s = timing_table.loc[timing_table["Processing Stage"].eq("Datalog extraction"), "Elapsed Time (s)"]
-        t2.metric("PDF extraction", f"{float(ext_s.iloc[0]):.2f} sec" if not ext_s.empty else "N/A")
-        t3.metric("Datalog extraction", f"{float(dl_s.iloc[0]):.2f} sec" if not dl_s.empty else "N/A")
+        t1.metric("Total processing time", f"{tot_s / 60:.2f} min" if tot_s >= 60 else f"{tot_s:.2f} sec")
+        es = timing_table.loc[timing_table["Processing Stage"].eq("PDF text extraction"), "Elapsed Time (s)"]
+        ds = timing_table.loc[timing_table["Processing Stage"].eq("Datalog extraction"), "Elapsed Time (s)"]
+        t2.metric("PDF extraction", f"{float(es.iloc[0]):.2f} sec" if not es.empty else "N/A")
+        t3.metric("Datalog extraction", f"{float(ds.iloc[0]):.2f} sec" if not ds.empty else "N/A")
         with st.expander("Processing time by stage", expanded=False):
             st.dataframe(timing_table, width="stretch", hide_index=True)
 
     st.markdown("### Premixing values used in calculations")
     rc1, rc2, rc3 = st.columns(3)
-    rc1.metric("Volume step size", f"{recipe_values['volume_step_ml']:g} mL")
-    rc2.metric("Pressure step size", f"{recipe_values['pressure_step_bar']:g} bar")
-    rc3.metric("Repeat cycle", f"{recipe_values['repeat_cycles']}")
-    st.caption(recipe_values["source"])
-    if recipe_values.get("selection_warning"):
-        st.warning(recipe_values["selection_warning"])
+    rc1.metric("Volume step size", f"{recipe['volume_step_ml']:g} mL")
+    rc2.metric("Pressure step size", f"{recipe['pressure_step_bar']:g} bar")
+    rc3.metric("Repeat cycle", f"{recipe['repeat_cycles']}")
+    st.caption(recipe["source"])
+    if recipe.get("selection_warning"):
+        st.warning(recipe["selection_warning"])
 
     st.markdown(f"### Selected report: {selected_result['file_name']}")
     c1, c2, c3, c4 = st.columns(4)
@@ -2758,118 +2289,107 @@ def main():
     st.subheader("Process Summary")
     st.dataframe(summaries, width="stretch", hide_index=True)
 
-    analysis_sections = [
-        "Recipe Settings",
-        "Datalog Explorer",
-        "Wetting Rise-Time Plot",
-        "Mixing Max-Pressure Plots",
-        "Blending Max-Pressure Plots",
-        "Premixing Engineering Analysis",
-        "premixing_updated",
-        "Diagnostics",
+    sections = [
+        "Recipe Settings", "Datalog Explorer", "Wetting Rise-Time Plot",
+        "Mixing Max-Pressure Plots", "Blending Max-Pressure Plots",
+        "Premixing Engineering Analysis", "premixing_updated", "Diagnostics",
     ]
-    active_section = st.radio("Analysis section", options=analysis_sections, horizontal=True, key="active_analysis_section")
+    active = st.radio("Analysis section", options=sections, horizontal=True, key="active_analysis_section")
 
-    if active_section == "Recipe Settings":
+    if active == "Recipe Settings":
         st.dataframe(settings, width="stretch", hide_index=True, height=520)
         st.download_button("Download Recipe Settings CSV", settings.to_csv(index=False).encode("utf-8"), "recipe_settings.csv", "text/csv")
 
-    elif active_section == "Datalog Explorer":
+    elif active == "Datalog Explorer":
         if datalog.empty:
             st.warning("No datalog rows were extracted.")
         else:
             stage = st.selectbox("Stage", [x for x in STAGES if x in set(datalog["Stage"])])
-            stage_data = datalog[datalog["Stage"].eq(stage)]
-            extruders = sorted(stage_data["Extruder"].dropna().astype(int).unique())
-            extruder = st.selectbox("Extruder", extruders) if len(extruders) else None
-            view = stage_data[stage_data["Extruder"].eq(extruder)] if extruder is not None else stage_data
-            available_runs = sorted(pd.to_numeric(view.get("Run Number", pd.Series(dtype="int64")), errors="coerce").dropna().astype(int).unique())
-            if len(available_runs) > 1:
-                selected_runs = st.multiselect("Run Number", available_runs, default=available_runs, format_func=lambda v: f"Run {v}")
-                view = view[view["Run Number"].isin(selected_runs)]
+            sdata = datalog[datalog["Stage"].eq(stage)]
+            exts = sorted(sdata["Extruder"].dropna().astype(int).unique())
+            ext = st.selectbox("Extruder", exts) if exts else None
+            view = sdata[sdata["Extruder"].eq(ext)] if ext is not None else sdata
+            runs = sorted(pd.to_numeric(view.get("Run Number", pd.Series(dtype="int64")), errors="coerce").dropna().astype(int).unique())
+            if len(runs) > 1:
+                sel_r = st.multiselect("Run Number", runs, default=runs, format_func=lambda v: f"Run {v}")
+                view = view[view["Run Number"].isin(sel_r)]
             steps = sorted(view["Step Name"].dropna().unique())
-            selected_steps = st.multiselect("Step Name", steps, default=steps)
-            view = view[view["Step Name"].isin(selected_steps)].copy()
-            stage_columns = ["Stage", "Machine", "Extruder", "Run Number", "Date & Time", "Step Name", "Source Page"] + DATALOG_COLUMNS[stage]
-            view = view[[c for c in stage_columns if c in view.columns]].sort_values(["Run Number", "Date & Time", "Source Page"], kind="stable").reset_index(drop=True)
+            sel_s = st.multiselect("Step Name", steps, default=steps)
+            view = view[view["Step Name"].isin(sel_s)].copy()
+            cols = ["Stage", "Machine", "Extruder", "Run Number", "Date & Time", "Step Name", "Source Page"] + DATALOG_COLUMNS[stage]
+            view = view[[c for c in cols if c in view.columns]].sort_values(["Run Number", "Date & Time", "Source Page"], kind="stable").reset_index(drop=True)
             view.insert(0, "Record No.", range(1, len(view) + 1))
             st.dataframe(view, width="stretch", hide_index=True, height=560)
-            st.download_button("Download Filtered Datalog CSV", view.to_csv(index=False).encode("utf-8"), f"{stage.lower()}_extruder_{extruder}.csv", "text/csv")
+            st.download_button("Download Filtered Datalog CSV", view.to_csv(index=False).encode("utf-8"), f"{stage.lower()}_extruder_{ext}.csv", "text/csv")
 
-    elif active_section == "Wetting Rise-Time Plot":
+    elif active == "Wetting Rise-Time Plot":
         st.markdown("#### Wetting Vacuum Rise-Time Analysis")
         limit = st.number_input("Rise time limit (Sec)", min_value=0.0, value=600.0, step=10.0)
         if wetting_rise_table.empty:
             st.warning("No Wetting timer-event table was generated.")
         else:
-            available = sorted(wetting_rise_table["Extruder"].unique())
-            selected = st.multiselect("Extruders", available, default=available)
-            table_view = wetting_rise_table[wetting_rise_table["Extruder"].isin(selected)].copy()
-            available_runs = sorted(table_view["Run Number"].dropna().astype(int).unique())
-            if len(available_runs) > 1:
-                selected_runs = st.multiselect("Wetting runs", available_runs, default=available_runs, format_func=lambda v: f"Run {v}", key="wetting_plot_runs")
-                table_view = table_view[table_view["Run Number"].isin(selected_runs)].copy()
-            else:
-                selected_runs = available_runs
-            st.dataframe(table_view, width="stretch", hide_index=True, height=430)
-            batch_number = batch.get("Batch no.") or "Batch"
-            fig = apply_graph_style(create_wetting_rise_time_plot(table_view, batch_number, limit), graph_font_family, graph_font_size)
-            st.plotly_chart(fig, width="stretch", config={"displaylogo": False, "scrollZoom": True, "toImageButtonOptions": {"format": "png", "filename": f"{batch_number}_wetting_rise_time", "height": 700, "width": 1200, "scale": 2}})
+            avail = sorted(wetting_rise_table["Extruder"].unique())
+            sel = st.multiselect("Extruders", avail, default=avail)
+            tv = wetting_rise_table[wetting_rise_table["Extruder"].isin(sel)].copy()
+            aruns = sorted(tv["Run Number"].dropna().astype(int).unique())
+            sruns = st.multiselect("Wetting runs", aruns, default=aruns, format_func=lambda v: f"Run {v}", key="wetting_plot_runs") if len(aruns) > 1 else aruns
+            tv = tv[tv["Run Number"].isin(sruns)].copy()
+            st.dataframe(tv, width="stretch", hide_index=True, height=430)
+            fig = apply_graph_style(create_wetting_rise_time_plot(tv, bn, limit), graph_font_family, graph_font_size)
+            st.plotly_chart(fig, width="stretch", config={"displaylogo": False, "scrollZoom": True})
             x1, x2 = st.columns(2)
-            x1.download_button("Download Rise-Time Table CSV", table_view.to_csv(index=False).encode("utf-8"), f"{batch_number}_wetting_rise_time.csv", "text/csv")
-            wkey = f"generated_html_wetting_{APP_SCHEMA_VERSION}_{selected_fingerprint}_{style_sig}_{limit:.2f}_{','.join(map(str, selected))}_r{','.join(map(str, selected_runs))}"
+            x1.download_button("Download Rise-Time Table CSV", tv.to_csv(index=False).encode("utf-8"), f"{bn}_wetting_rise_time.csv", "text/csv")
+            wkey = f"generated_html_wetting_{APP_SCHEMA_VERSION}_{selected_fp}_{style_sig}_{limit:.2f}_{','.join(map(str, sel))}_r{','.join(map(str, sruns))}"
             if x2.button("Prepare Interactive Plot HTML", key=f"prepare_{wkey}"):
                 st.session_state[wkey] = create_editable_interactive_html(fig)
             if wkey in st.session_state:
-                x2.download_button("Download Interactive Plot HTML", st.session_state[wkey], f"{batch_number}_wetting_rise_time_interactive.html", "text/html", key=f"download_{wkey}", on_click="ignore")
+                x2.download_button("Download Interactive Plot HTML", st.session_state[wkey], f"{bn}_wetting_rise_time_interactive.html", "text/html", key=f"download_{wkey}", on_click="ignore")
 
-    elif active_section == "Mixing Max-Pressure Plots":
+    elif active == "Mixing Max-Pressure Plots":
         st.markdown("#### Mixing Maximum Pressure by Extrusion Cycle")
         mixing_pressure_table = ensure_mixing_pressure_schema(mixing_pressure_table, datalog, summaries)
         if mixing_pressure_table.empty:
             st.warning("No directional Mixing pressure-cycle data were generated.")
         else:
-            mixing_extruders = sorted(mixing_pressure_table["Extruder"].unique().astype(int))
-            sel_ext = st.selectbox("Mixing extruder", mixing_extruders, key="mixing_plot_extruder")
-            available_runs = sorted(pd.to_numeric(mixing_pressure_table.loc[mixing_pressure_table["Extruder"].eq(sel_ext), "Run Number"], errors="coerce").dropna().astype(int).unique()) or [1]
-            sel_runs = st.multiselect("Mixing runs", options=available_runs, default=available_runs, format_func=lambda v: f"Run {v}", key="mixing_plot_runs")
-            if not sel_runs:
+            sel_ext = st.selectbox("Mixing extruder", sorted(mixing_pressure_table["Extruder"].unique().astype(int)), key="mixing_plot_extruder")
+            aruns = sorted(pd.to_numeric(mixing_pressure_table.loc[mixing_pressure_table["Extruder"].eq(sel_ext), "Run Number"], errors="coerce").dropna().astype(int).unique()) or [1]
+            sruns = st.multiselect("Mixing runs", aruns, default=aruns, format_func=lambda v: f"Run {v}", key="mixing_plot_runs")
+            if not sruns:
                 st.warning("Select at least one Mixing run to display the results.")
             else:
-                avail_orifices = [o for o in ["5 mm", "3.8 mm", "2 mm", "1.5 mm"] if o in set(mixing_pressure_table.loc[mixing_pressure_table["Extruder"].eq(sel_ext) & mixing_pressure_table["Run Number"].isin(sel_runs), "Orifice"])]
-                sel_orifices = st.multiselect("Extrusion stages", avail_orifices, default=avail_orifices, key="mixing_plot_orifices")
-                mixing_view = mixing_pressure_table[mixing_pressure_table["Extruder"].eq(sel_ext) & mixing_pressure_table["Run Number"].isin(sel_runs) & mixing_pressure_table["Orifice"].isin(sel_orifices)].copy()
-                st.dataframe(mixing_view, width="stretch", hide_index=True, height=360)
+                aorif = [o for o in ["5 mm", "3.8 mm", "2 mm", "1.5 mm"] if o in set(mixing_pressure_table.loc[mixing_pressure_table["Extruder"].eq(sel_ext) & mixing_pressure_table["Run Number"].isin(sruns), "Orifice"])]
+                sorif = st.multiselect("Extrusion stages", aorif, default=aorif, key="mixing_plot_orifices")
+                mview = mixing_pressure_table[mixing_pressure_table["Extruder"].eq(sel_ext) & mixing_pressure_table["Run Number"].isin(sruns) & mixing_pressure_table["Orifice"].isin(sorif)].copy()
+                st.dataframe(mview, width="stretch", hide_index=True, height=360)
 
-                bn = batch.get("Batch no.") or "Batch"
                 combined_figs = {}
-                orifice_styles = {
+                ostyles = {
                     "5 mm": ("#0057B8", "#D62728", "circle", "diamond", "solid", "dash"),
                     "3.8 mm": ("#2E8B57", "#C2185B", "square", "triangle-up", "solid", "dot"),
                     "2 mm": ("#008B8B", "#8B4513", "cross", "triangle-down", "dashdot", "longdash"),
                     "1.5 mm": ("#7030A0", "#FF8C00", "star", "hexagon", "longdashdot", "dot"),
                 }
-                for orifice in sel_orifices:
-                    stage_runs, combined_rows, offset = [], [], 0
-                    for rn in sel_runs:
+                for orifice in sorif:
+                    st_runs, crows, off = [], [], 0
+                    for rn in sruns:
                         rd = mixing_pressure_table[mixing_pressure_table["Extruder"].eq(sel_ext) & mixing_pressure_table["Run Number"].eq(rn) & mixing_pressure_table["Orifice"].eq(orifice)].sort_values("Cycle").copy()
                         if rd.empty:
                             continue
-                        stage_runs.append(rn)
+                        st_runs.append(rn)
                         rd["Original Cycle"] = rd["Cycle"].astype(int)
-                        rd["Combined Cycle"] = rd["Original Cycle"] + offset
-                        combined_rows.append(rd)
-                        offset += int(rd["Original Cycle"].max())
-                    if not combined_rows:
+                        rd["Combined Cycle"] = rd["Original Cycle"] + off
+                        crows.append(rd)
+                        off += int(rd["Original Cycle"].max())
+                    if not crows:
                         continue
-                    sdata = pd.concat(combined_rows, ignore_index=True).sort_values(["Combined Cycle", "Run Number", "Original Cycle"], kind="stable")
-                    rc, lc, rs, ls, rdsh, ldsh = orifice_styles.get(orifice, orifice_styles["5 mm"])
+                    sd = pd.concat(crows, ignore_index=True).sort_values(["Combined Cycle", "Run Number", "Original Cycle"], kind="stable")
+                    rc, lc, rs, ls, rdsh, ldsh = ostyles.get(orifice, ostyles["5 mm"])
                     sfig = go.Figure()
                     for col, name, color, sym, dash, dcols in [
-                        ("Max Pressure Left - Move Right (bar)", f"{orifice} | Loadcell Left Max | movement to accumulator right", rc, rs, rdsh, ["Run Number", "Original Cycle", "Move Right Start", "Move Right End", "Move Right Source Pages"]),
-                        ("Max Pressure Right - Move Left (bar)", f"{orifice} | Loadcell Right Max | movement to accumulator left", lc, ls, ldsh, ["Run Number", "Original Cycle", "Move Left Start", "Move Left End", "Move Left Source Pages"]),
+                        ("Max Pressure Left - Move Right (bar)", f"{orifice} | Loadcell Left Max | to right", rc, rs, rdsh, ["Run Number", "Original Cycle", "Move Right Start", "Move Right End", "Move Right Source Pages"]),
+                        ("Max Pressure Right - Move Left (bar)", f"{orifice} | Loadcell Right Max | to left", lc, ls, ldsh, ["Run Number", "Original Cycle", "Move Left Start", "Move Left End", "Move Left Source Pages"]),
                     ]:
-                        vals = sdata.dropna(subset=[col]).copy()
+                        vals = sd.dropna(subset=[col]).copy()
                         if vals.empty:
                             continue
                         custom = vals[dcols].copy()
@@ -2878,173 +2398,245 @@ def main():
                         sfig.add_trace(go.Scatter(
                             x=vals["Combined Cycle"], y=vals[col], mode="lines+markers", name=name, customdata=custom.to_numpy(),
                             line={"color": color, "width": 3, "dash": dash}, marker={"color": color, "size": 9, "symbol": sym},
-                            hovertemplate=f"<b>{name}</b><br>Combined cycle: %{{x}}<br>Run: %{{customdata[0]}}<br>Original cycle: %{{customdata[1]}}<br>Maximum pressure: %{{y:.2f}} bar<br>Start: %{{customdata[2]}}<br>End: %{{customdata[3]}}<br>Page(s): %{{customdata[4]}}<extra></extra>",
+                            hovertemplate=f"<b>{name}</b><br>Combined cycle: %{{x}}<br>Run: %{{customdata[0]}}<br>Orig cycle: %{{customdata[1]}}<br>Max pressure: %{{y:.2f}} bar<br>Start: %{{customdata[2]}}<br>End: %{{customdata[3]}}<br>Page(s): %{{customdata[4]}}<extra></extra>",
                         ))
-                    max_c = int(sdata["Combined Cycle"].max())
-                    max_p = sdata[["Max Pressure Left - Move Right (bar)", "Max Pressure Right - Move Left (bar)"]].max().max()
-                    y_max = max(200, float(max_p) * 1.12) if pd.notna(max_p) else 200
                     boff = 0
-                    for rn in stage_runs[:-1]:
-                        boff += int(sdata.loc[sdata["Run Number"].eq(rn), "Original Cycle"].max())
+                    for rn in st_runs[:-1]:
+                        boff += int(sd.loc[sd["Run Number"].eq(rn), "Original Cycle"].max())
                         sfig.add_vline(x=boff + 0.5, line_width=1, line_dash="dot", line_color="#808080")
-                    rtext = ", ".join(f"Run {r}" for r in stage_runs)
+                    max_p = sd[["Max Pressure Left - Move Right (bar)", "Max Pressure Right - Move Left (bar)"]].max().max()
+                    rtext = ", ".join(f"Run {r}" for r in st_runs)
                     sfig.update_layout(
-                        title={"text": f"{bn}<br>EXTRUDER - {int(sel_ext)} | {rtext} | MIXING: Extrusion {orifice} cycles", "x": 0.5, "xanchor": "center"},
+                        title={"text": f"{bn}<br>EXTRUDER - {int(sel_ext)} | {rtext} | MIXING: {orifice}", "x": 0.5, "xanchor": "center"},
                         xaxis_title="<b>Combined Cycles Across Selected Runs</b>", yaxis_title="<b>Maximum Pressure (bar)</b>",
-                        xaxis={"dtick": 1, "range": [0.5, max_c + 0.5]}, yaxis={"range": [0, y_max]},
+                        xaxis={"dtick": 1, "range": [0.5, int(sd["Combined Cycle"].max()) + 0.5]},
+                        yaxis={"range": [0, max(200, float(max_p) * 1.12) if pd.notna(max_p) else 200]},
                         hovermode="closest", height=700, margin={"l": 70, "r": 30, "t": 110, "b": 140},
                     )
                     apply_graph_style(sfig, graph_font_family, graph_font_size)
                     combined_figs[orifice] = sfig
                     st.markdown(f"##### Extruder {sel_ext} | {orifice} | {rtext}")
-                    st.plotly_chart(sfig, width="stretch", config={"displaylogo": False, "scrollZoom": True}, key=f"mixing_chart_{sel_ext}_{'_'.join(map(str, stage_runs))}_{orifice}")
+                    st.plotly_chart(sfig, width="stretch", config={"displaylogo": False, "scrollZoom": True}, key=f"mix_ch_{sel_ext}_{'_'.join(map(str, st_runs))}_{orifice}")
 
                 mhtml = go.Figure()
-                for orifice in sel_orifices:
+                for orifice in sorif:
                     if orifice in combined_figs:
                         for tr in combined_figs[orifice].data:
                             mhtml.add_trace(tr)
                 mhtml.update_layout(title=f"{bn} | Extruder {sel_ext} | Mixing Max Pressure", xaxis_title="<b>Cycles</b>", yaxis_title="<b>Maximum Pressure (bar)</b>", hovermode="closest", height=700)
                 apply_graph_style(mhtml, graph_font_family, graph_font_size)
                 m1, m2 = st.columns(2)
-                rtag = "_".join(map(str, sel_runs))
-                m1.download_button("Download Mixing Max-Pressure Table CSV", mixing_view.to_csv(index=False).encode("utf-8"), f"{bn}_extruder_{sel_ext}_runs_{rtag}_mixing_max_pressure.csv", "text/csv")
-                mkey = f"generated_html_mixing_{APP_SCHEMA_VERSION}_{selected_fingerprint}_{style_sig}_{sel_ext}_runs_{rtag}_{'_'.join(sel_orifices)}"
+                rtag = "_".join(map(str, sruns))
+                m1.download_button("Download Mixing Max-Pressure CSV", mview.to_csv(index=False).encode("utf-8"), f"{bn}_ext_{sel_ext}_runs_{rtag}_mixing.csv", "text/csv")
+                mkey = f"generated_html_mixing_{APP_SCHEMA_VERSION}_{selected_fp}_{style_sig}_{sel_ext}_r{rtag}_{'_'.join(sorif)}"
                 if m2.button("Prepare Interactive Mixing HTML", key=f"prepare_{mkey}"):
                     st.session_state[mkey] = create_editable_interactive_html(mhtml)
                 if mkey in st.session_state:
-                    m2.download_button("Download Interactive Mixing Plot HTML", st.session_state[mkey], f"{bn}_extruder_{sel_ext}_runs_{rtag}_mixing_max_pressure.html", "text/html", key=f"download_{mkey}", on_click="ignore")
+                    m2.download_button("Download Interactive Mixing HTML", st.session_state[mkey], f"{bn}_ext_{sel_ext}_runs_{rtag}_mixing.html", "text/html", key=f"download_{mkey}", on_click="ignore")
 
-    elif active_section == "Blending Max-Pressure Plots":
+    elif active == "Blending Max-Pressure Plots":
         st.markdown("#### Blending Maximum Pressure by Cycle")
         if blending_pressure_table.empty:
             st.warning("No directional Blending pressure-cycle data were generated.")
         else:
-            b_exts = sorted(blending_pressure_table["Extruder"].dropna().astype(int).unique())
-            sel_b_ext = st.selectbox("Blending extruder", b_exts, key="blending_plot_extruder")
-            b_runs = sorted(blending_pressure_table.loc[blending_pressure_table["Extruder"].eq(sel_b_ext), "Run Number"].dropna().astype(int).unique()) or [1]
-            sel_b_run = st.selectbox("Blending run", b_runs, format_func=lambda v: f"Run {v}", key="blending_plot_run")
-            avail_phases = [p for p in ["Pre-pH Blending", "Post-pH Blending"] if p in set(blending_pressure_table.loc[blending_pressure_table["Extruder"].eq(sel_b_ext) & blending_pressure_table["Run Number"].eq(sel_b_run), "Blending Phase"].astype(str))]
-            sel_phases = st.multiselect("Blending phases", avail_phases, default=avail_phases, key="blending_plot_phases")
-            bview = blending_pressure_table[blending_pressure_table["Extruder"].eq(sel_b_ext) & blending_pressure_table["Run Number"].eq(sel_b_run) & blending_pressure_table["Blending Phase"].astype(str).isin(sel_phases)].copy()
+            sel_be = st.selectbox("Blending extruder", sorted(blending_pressure_table["Extruder"].dropna().astype(int).unique()), key="blending_plot_extruder")
+            bruns = sorted(blending_pressure_table.loc[blending_pressure_table["Extruder"].eq(sel_be), "Run Number"].dropna().astype(int).unique()) or [1]
+            sel_br = st.selectbox("Blending run", bruns, format_func=lambda v: f"Run {v}", key="blending_plot_run")
+            aphases = [p for p in ["Pre-pH Blending", "Post-pH Blending"] if p in set(blending_pressure_table.loc[blending_pressure_table["Extruder"].eq(sel_be) & blending_pressure_table["Run Number"].eq(sel_br), "Blending Phase"].astype(str))]
+            sphases = st.multiselect("Blending phases", aphases, default=aphases, key="blending_plot_phases")
+            bview = blending_pressure_table[blending_pressure_table["Extruder"].eq(sel_be) & blending_pressure_table["Run Number"].eq(sel_br) & blending_pressure_table["Blending Phase"].astype(str).isin(sphases)].copy()
             st.dataframe(bview, width="stretch", hide_index=True, height=380)
 
-            bn = batch.get("Batch no.") or "Batch"
             comb_b = go.Figure()
-            bcolors, bsyms, bdashes, bidx = ["#0057B8", "#D62728", "#2E8B57", "#FF8C00"], ["circle", "diamond", "triangle-up", "square"], ["solid", "dash", "dot", "dashdot"], 0
-            for phase in sel_phases:
-                bfig = apply_graph_style(create_blending_pressure_plot(blending_pressure_table, sel_b_ext, sel_b_run, phase, bn), graph_font_family, graph_font_size)
-                st.plotly_chart(bfig, width="stretch", config={"displaylogo": False, "scrollZoom": True}, key=f"blending_chart_{sel_b_ext}_{sel_b_run}_{phase}")
-                for tr in create_blending_pressure_plot(blending_pressure_table, sel_b_ext, sel_b_run, phase, bn).data:
+            bc, bs, bd, bi = ["#0057B8", "#D62728", "#2E8B57", "#FF8C00"], ["circle", "diamond", "triangle-up", "square"], ["solid", "dash", "dot", "dashdot"], 0
+            for phase in sphases:
+                bfig = apply_graph_style(create_blending_pressure_plot(blending_pressure_table, sel_be, sel_br, phase, bn), graph_font_family, graph_font_size)
+                st.plotly_chart(bfig, width="stretch", config={"displaylogo": False, "scrollZoom": True}, key=f"blend_ch_{sel_be}_{sel_br}_{phase}")
+                for tr in create_blending_pressure_plot(blending_pressure_table, sel_be, sel_br, phase, bn).data:
                     tr.name = f"{phase} | {tr.name}"
-                    tr.line.color, tr.line.dash, tr.line.width = bcolors[bidx % 4], bdashes[bidx % 4], 3
-                    tr.marker.color, tr.marker.symbol, tr.marker.size = bcolors[bidx % 4], bsyms[bidx % 4], 9
+                    tr.line.color, tr.line.dash, tr.line.width = bc[bi % 4], bd[bi % 4], 3
+                    tr.marker.color, tr.marker.symbol, tr.marker.size = bc[bi % 4], bs[bi % 4], 9
                     comb_b.add_trace(tr)
-                    bidx += 1
-            comb_b.update_layout(title=f"{bn} | Extruder {sel_b_ext} | Run {sel_b_run} | Blending Max Pressure", xaxis_title="<b>Cycles</b>", yaxis_title="<b>Maximum Pressure (bar)</b>", hovermode="closest", height=700)
+                    bi += 1
+            comb_b.update_layout(title=f"{bn} | Extruder {sel_be} | Run {sel_br} | Blending Max Pressure", xaxis_title="<b>Cycles</b>", yaxis_title="<b>Maximum Pressure (bar)</b>", hovermode="closest", height=700)
             apply_graph_style(comb_b, graph_font_family, graph_font_size)
             b1, b2 = st.columns(2)
-            b1.download_button("Download Blending Max-Pressure Table CSV", bview.to_csv(index=False).encode("utf-8"), f"{bn}_extruder_{sel_b_ext}_run_{sel_b_run}_blending_max_pressure.csv", "text/csv")
-            bkey = f"generated_html_blending_{APP_SCHEMA_VERSION}_{selected_fingerprint}_{style_sig}_{sel_b_ext}_r{sel_b_run}_{'_'.join(sel_phases)}"
+            b1.download_button("Download Blending Max-Pressure CSV", bview.to_csv(index=False).encode("utf-8"), f"{bn}_ext_{sel_be}_run_{sel_br}_blending.csv", "text/csv")
+            bkey = f"generated_html_blending_{APP_SCHEMA_VERSION}_{selected_fp}_{style_sig}_{sel_be}_r{sel_br}_{'_'.join(sphases)}"
             if b2.button("Prepare Interactive Blending HTML", key=f"prepare_{bkey}"):
                 st.session_state[bkey] = create_editable_interactive_html(comb_b)
             if bkey in st.session_state:
-                b2.download_button("Download Interactive Blending Plot HTML", st.session_state[bkey], f"{bn}_extruder_{sel_b_ext}_run_{sel_b_run}_blending_max_pressure.html", "text/html", key=f"download_{bkey}", on_click="ignore")
+                b2.download_button("Download Interactive Blending HTML", st.session_state[bkey], f"{bn}_ext_{sel_be}_run_{sel_br}_blending.html", "text/html", key=f"download_{bkey}", on_click="ignore")
 
-    elif active_section == "Premixing Engineering Analysis":
-        pressure_step_val = recipe_values["pressure_step_bar"]
+    elif active == "Premixing Engineering Analysis":
         st.markdown("#### Premixing Predicted Volume-Step Analysis (Present Logic)")
         if premix_summary.empty:
             st.warning("No Premixing bidirectional volume-step analysis was generated.")
         else:
-            p_exts = sorted(premix_summary["Extruder"].unique().astype(int))
-            sel_p_ext = st.selectbox("Premixing extruder", p_exts, key="premixing_analysis_extruder")
-            p_runs = sorted(premix_summary.loc[premix_summary["Extruder"].eq(sel_p_ext), "Run Number"].dropna().astype(int).unique()) or [1]
-            sel_p_run = st.selectbox("Premixing run", p_runs, format_func=lambda v: f"Run {v}", key="premixing_analysis_run")
-            sview = premix_summary[premix_summary["Extruder"].eq(sel_p_ext) & premix_summary["Run Number"].eq(sel_p_run)].copy()
-            pmode = st.radio("Pressure to plot", options=["Actual Max Pressure", "Pressure Step"], horizontal=True, key="premixing_pressure_plot_mode")
-            bn = batch.get("Batch no.") or "Batch"
+            sel_pe = st.selectbox("Premixing extruder", sorted(premix_summary["Extruder"].unique().astype(int)), key="premixing_analysis_extruder")
+            pruns = sorted(premix_summary.loc[premix_summary["Extruder"].eq(sel_pe), "Run Number"].dropna().astype(int).unique()) or [1]
+            sel_pr = st.selectbox("Premixing run", pruns, format_func=lambda v: f"Run {v}", key="premixing_analysis_run")
+            sview = premix_summary[premix_summary["Extruder"].eq(sel_pe) & premix_summary["Run Number"].eq(sel_pr)].copy()
+            pmode = st.radio("Pressure to plot", ["Actual Max Pressure", "Pressure Step"], horizontal=True, key="premixing_pressure_plot_mode")
             pfig = apply_graph_style(
-                create_premixing_volume_step_plot(premix_summary, sel_p_ext, sel_p_run, bn, pmode, selected_premixing_step_volume_ml, pressure_step_val, "PRE-MIXING"),
+                create_premixing_volume_step_plot(premix_summary, sel_pe, sel_pr, bn, pmode, recipe["volume_step_ml"], recipe["pressure_step_bar"], "PRE-MIXING"),
                 graph_font_family, graph_font_size,
             )
-            st.plotly_chart(pfig, width="stretch", config={"displaylogo": False, "scrollZoom": True}, key=f"premix_chart_{sel_p_ext}_{sel_p_run}")
+            st.plotly_chart(pfig, width="stretch", config={"displaylogo": False, "scrollZoom": True}, key=f"pmx_ch_{sel_pe}_{sel_pr}")
             st.dataframe(sview, width="stretch", hide_index=True, height=360)
             with st.expander("Directional movement blocks"):
-                st.dataframe(premix_blocks[premix_blocks["Extruder"].eq(sel_p_ext) & premix_blocks["Run Number"].eq(sel_p_run)], width="stretch", hide_index=True, height=420)
+                st.dataframe(premix_blocks[premix_blocks["Extruder"].eq(sel_pe) & premix_blocks["Run Number"].eq(sel_pr)], width="stretch", hide_index=True, height=420)
             with st.expander("Improved bidirectional pairing"):
-                st.dataframe(premix_pairs[premix_pairs["Extruder"].eq(sel_p_ext) & premix_pairs["Run Number"].eq(sel_p_run)], width="stretch", hide_index=True, height=420)
+                st.dataframe(premix_pairs[premix_pairs["Extruder"].eq(sel_pe) & premix_pairs["Run Number"].eq(sel_pr)], width="stretch", hide_index=True, height=420)
             with st.expander("Reverse-predicted volume and pressure sequence"):
-                st.dataframe(premix_prediction[premix_prediction["Extruder"].eq(sel_p_ext) & premix_prediction["Run Number"].eq(sel_p_run)], width="stretch", hide_index=True, height=450)
+                st.dataframe(premix_prediction[premix_prediction["Extruder"].eq(sel_pe) & premix_prediction["Run Number"].eq(sel_pr)], width="stretch", hide_index=True, height=450)
             p1, p2 = st.columns(2)
-            p1.download_button("Download Premixing Volume-Step Summary CSV", sview.to_csv(index=False).encode("utf-8"), f"{bn}_extruder_{sel_p_ext}_run_{sel_p_run}_premixing_summary.csv", "text/csv")
-            pkey = f"generated_html_premix_{APP_SCHEMA_VERSION}_{selected_fingerprint}_{style_sig}_{sel_p_ext}_r{sel_p_run}_{pmode}_{selected_premixing_step_volume_ml}"
+            p1.download_button("Download Premixing Summary CSV", sview.to_csv(index=False).encode("utf-8"), f"{bn}_ext_{sel_pe}_run_{sel_pr}_premixing_summary.csv", "text/csv")
+            pkey = f"generated_html_premix_{APP_SCHEMA_VERSION}_{selected_fp}_{style_sig}_{sel_pe}_r{sel_pr}_{pmode}_{recipe['volume_step_ml']}"
             if p2.button("Prepare Interactive Premixing HTML", key=f"prepare_{pkey}"):
                 st.session_state[pkey] = create_editable_interactive_html(pfig)
             if pkey in st.session_state:
-                p2.download_button("Download Interactive Premixing Plot HTML", st.session_state[pkey], f"{bn}_extruder_{sel_p_ext}_run_{sel_p_run}_premixing_plot.html", "text/html", key=f"download_{pkey}", on_click="ignore")
+                p2.download_button("Download Interactive Premixing HTML", st.session_state[pkey], f"{bn}_ext_{sel_pe}_run_{sel_pr}_premixing_plot.html", "text/html", key=f"download_{pkey}", on_click="ignore")
 
-    elif active_section == "premixing_updated":
+    elif active == "premixing_updated":
         st.markdown("#### premixing_updated (Appendix E 028500-SDS-06 PLC State-Machine Logic)")
         st.caption(
-            f"Cylinder diameter = {PREMIXING_CYLINDER_DIAMETER_MM:g} mm. Step 0 initializes "
-            "Actual set volume = Volume step size, Actual set pressure = Pressure step size, CurrentCycle = 1. "
-            "Step 30/35 moves L-to-R by 1xV; Step 60/65 moves R-to-L by 2xV; Step 90 branches to Step 110 "
-            "(Volume += dV, Cycle = 1) when both positions are reached, or Step 100 (Repeat or Pressure += dP & Cycle = 1)."
+            f"Cylinder diameter = {PREMIXING_CYLINDER_DIAMETER_MM:g} mm. Step 0 initializes Actual set volume = Volume step size, "
+            "Actual set pressure = Pressure step size, CurrentCycle = 1. Step 30/35 moves L-to-R (1xV), Step 60/65 moves R-to-L (2xV), "
+            "and Step 90 branches to Step 110 (Volume += dV, Cycle = 1) or Step 100 (Repeat / Pressure += dP & Cycle = 1)."
         )
-        if premix_updated_summary.empty:
+        if premix_upd_summary.empty:
             st.warning("No updated Premixing volume-step analysis was generated.")
         else:
-            upd_extruders = sorted(premix_updated_summary["Extruder"].unique().astype(int))
-            sel_u_ext = st.selectbox("Premixing extruder (updated)", upd_extruders, key="premixing_updated_extruder")
-            upd_runs = sorted(premix_updated_summary.loc[premix_updated_summary["Extruder"].eq(sel_u_ext), "Run Number"].dropna().astype(int).unique()) or [1]
-            sel_u_run = st.selectbox("Premixing run (updated)", upd_runs, format_func=lambda v: f"Run {v}", key="premixing_updated_run")
+            sel_ue = st.selectbox("Premixing extruder (updated)", sorted(premix_upd_summary["Extruder"].unique().astype(int)), key="premixing_updated_extruder")
+            uruns = sorted(premix_upd_summary.loc[premix_upd_summary["Extruder"].eq(sel_ue), "Run Number"].dropna().astype(int).unique()) or [1]
+            sel_ur = st.selectbox("Premixing run (updated)", uruns, format_func=lambda v: f"Run {v}", key="premixing_updated_run")
 
-            active_prof = recipe_values.get("profiles_by_run", {}).get((int(sel_u_ext), int(sel_u_run)))
-            run_vol_step_ml = active_prof["volume_step_ml"] if active_prof else selected_premixing_step_volume_ml
-            run_press_step_bar = active_prof["pressure_step_bar"] if active_prof else recipe_values["pressure_step_bar"]
-            run_repeat_cycles = active_prof["repeat_cycles"] if active_prof else recipe_values["repeat_cycles"]
+            prof = recipe.get("profiles_by_run", {}).get((int(sel_ue), int(sel_ur)))
+            r_vol = prof["volume_step_ml"] if prof else recipe["volume_step_ml"]
+            r_pr = prof["pressure_step_bar"] if prof else recipe["pressure_step_bar"]
+            r_rep = prof["repeat_cycles"] if prof else recipe["repeat_cycles"]
+            u1, u2, u3 = st.columns(3)
+            u1.metric("Run Volume Step", f"{r_vol:g} mL")
+            u2.metric("Run Pressure Step", f"{r_pr:g} bar")
+            u3.metric("Run Repeat Cycles", f"{r_rep}")
 
-            u_c1, u_c2, u_c3 = st.columns(3)
-            u_c1.metric("Run Volume Step", f"{run_vol_step_ml:g} mL")
-            u_c2.metric("Run Pressure Step", f"{run_press_step_bar:g} bar")
-            u_c3.metric("Run Repeat Cycles", f"{run_repeat_cycles}")
-
-            upd_sview = premix_updated_summary[premix_updated_summary["Extruder"].eq(sel_u_ext) & premix_updated_summary["Run Number"].eq(sel_u_run)].copy()
-            umode = st.radio("Pressure to plot (updated)", options=["Actual Max Pressure", "Pressure Step"], horizontal=True, key="premixing_updated_pressure_plot_mode")
-            bn = batch.get("Batch no.") or "Batch"
+            upd_sv = premix_upd_summary[premix_upd_summary["Extruder"].eq(sel_ue) & premix_upd_summary["Run Number"].eq(sel_ur)].copy()
+            umode = st.radio("Pressure to plot (updated)", ["Actual Max Pressure", "Pressure Step"], horizontal=True, key="premixing_updated_pressure_plot_mode")
             ufig = apply_graph_style(
-                create_premixing_volume_step_plot(premix_updated_summary, sel_u_ext, sel_u_run, bn, umode, run_vol_step_ml, run_press_step_bar, "PRE-MIXING (UPDATED)"),
+                create_premixing_volume_step_plot(premix_upd_summary, sel_ue, sel_ur, bn, umode, r_vol, r_pr, "PRE-MIXING (UPDATED)"),
                 graph_font_family, graph_font_size,
             )
-            st.plotly_chart(ufig, width="stretch", config={"displaylogo": False, "scrollZoom": True}, key=f"premix_updated_chart_{sel_u_ext}_{sel_u_run}")
-            st.dataframe(upd_sview, width="stretch", hide_index=True, height=360)
+            st.plotly_chart(ufig, width="stretch", config={"displaylogo": False, "scrollZoom": True}, key=f"pmx_upd_ch_{sel_ue}_{sel_ur}")
+            st.dataframe(upd_sv, width="stretch", hide_index=True, height=360)
 
             st.markdown("---")
             st.markdown("#### Side-by-Side Comparison: Present vs. Updated (Appendix E) Logic")
-            st.caption(
-                "Yellow = Volume Step / Attempt count difference | Red = Pressure Step difference | "
-                "Blue = Attempt/Step present in only one method | Green = Exact match."
-            )
-            att_diff_view = premix_attempt_comparison[
-                premix_attempt_comparison["Extruder"].eq(sel_u_ext) & premix_attempt_comparison["Run Number"].eq(sel_u_run)
-            ].copy()
-            sum_diff_view = premix_summary_comparison[
-                premix_summary_comparison["Extruder"].eq(sel_u_ext) & premix_summary_comparison["Run Number"].eq(sel_u_run)
-            ].copy()
+            st.caption("Yellow = Volume Step / Attempts diff | Red = Pressure Step diff | Blue = Only in one method | Green = Match.")
+            av = att_comp[att_comp["Extruder"].eq(sel_ue) & att_comp["Run Number"].eq(sel_ur)].copy()
+            sv = sum_comp[sum_comp["Extruder"].eq(sel_ue) & sum_comp["Run Number"].eq(sel_ur)].copy()
 
-            if att_diff_view.empty:
+            if av.empty:
                 st.info("No comparable attempts available for this Extruder and Run.")
             else:
-                total_att = len(att_diff_view)
-                vol_diffs = int(att_diff_view["Difference Type"].str.contains("Volume", na=False).sum())
-                press_diffs = int(att_diff_view["Difference Type"].str.contains("Pressure", na=False).sum())
-                unmatched = int(att_diff_view["Difference Type"].isin(["Present Only", "Updated Only"]).sum())
                 d1, d2, d3, d4 = st.columns(4)
-                d1.metric("Aligned Attempts", f"{total_att}")
-                d2.metric("Volume Step Diffs", f"{vol_diffs}")
-                d3.metric("Pressure Step Diffs", f"{press_diffs}")
-                d4.metric("Unmatched Attempts", f"{unmatched}")
+                d1.metric("Aligned Attempts", f"{len(av)}")
+                d2.metric("Volume Step Diffs", f"{int(av['Difference Type'].str.contains('Volume', na=False).sum())}")
+                d3.metric("Pressure Step Diffs", f"{int(av['Difference Type'].str.contains('Pressure', na=False).sum())}")
+                d4.metric("Unmatched Attempts", f"{int(av['Difference Type'].isin(['Present Only', 'Updated Only']).sum())}")
 
                 only_diffs = st.checkbox("Show only divergent rows", value=False, key="premix_diff_only_divergent")
-                att_display = att_diff_view[att_diff_
+                att_disp = av[av["Difference Type"].ne("Match")] if only_diffs else av
+                sum_disp = sv[sv["Difference Type"].ne("Match")] if only_diffs else sv
+
+                st.markdown("##### Attempt-by-Attempt Comparison")
+                if att_disp.empty:
+                    st.success("All aligned attempts match exactly between Present and Updated logic.")
+                else:
+                    att_fmt = {
+                        "Volume Step (Present, mL)": "{:.2f}", "Volume Step (Updated, mL)": "{:.2f}", "Volume Diff (mL)": "{:+.2f}",
+                        "Pressure Step (Present, bar)": "{:.1f}", "Pressure Step (Updated, bar)": "{:.1f}", "Pressure Diff (bar)": "{:+.1f}",
+                        "Actual Max Pressure (bar)": "{:.2f}", "L-to-R Vol (Updated, mL)": "{:.2f}", "R-to-L Vol (Updated, mL)": "{:.2f}",
+                    }
+                    st.dataframe(
+                        style_premixing_comparison(
+                            att_disp,
+                            {"Volume Step (Present, mL)", "Volume Step (Updated, mL)", "Volume Diff (mL)"},
+                            {"Pressure Step (Present, bar)", "Pressure Step (Updated, bar)", "Pressure Diff (bar)"},
+                            "Volume", att_fmt,
+                        ),
+                        width="stretch", hide_index=True, height=420,
+                    )
+
+                st.markdown("##### Volume-Step Summary Comparison")
+                if sum_disp.empty:
+                    st.success("All Volume-Step summary rows match exactly.")
+                else:
+                    sum_fmt = {
+                        "Volume Step (mL)": "{:.2f}", "Attempts (Present)": "{:.0f}", "Attempts (Updated)": "{:.0f}", "Attempts Diff": "{:+.0f}",
+                        "Pressure Step (Present, bar)": "{:.1f}", "Pressure Step (Updated, bar)": "{:.1f}", "Pressure Step Diff (bar)": "{:+.1f}",
+                        "Max Loadcell Left (Present, bar)": "{:.2f}", "Max Loadcell Left (Updated, bar)": "{:.2f}",
+                        "Max Loadcell Right (Present, bar)": "{:.2f}", "Max Loadcell Right (Updated, bar)": "{:.2f}",
+                    }
+                    st.dataframe(
+                        style_premixing_comparison(
+                            sum_disp,
+                            {"Attempts (Present)", "Attempts (Updated)", "Attempts Diff"},
+                            {"Pressure Step (Present, bar)", "Pressure Step (Updated, bar)", "Pressure Step Diff (bar)"},
+                            "Attempts", sum_fmt,
+                        ),
+                        width="stretch", hide_index=True, height=320,
+                    )
+
+                dc1, dc2 = st.columns(2)
+                dc1.download_button("Download Attempt Comparison CSV", av.to_csv(index=False).encode("utf-8"), f"{bn}_ext_{sel_ue}_run_{sel_ur}_premix_attempt_diff.csv", "text/csv", key=f"csv_ad_{selected_fp}_{sel_ue}_{sel_ur}")
+                dc2.download_button("Download Summary Comparison CSV", sv.to_csv(index=False).encode("utf-8"), f"{bn}_ext_{sel_ue}_run_{sel_ur}_premix_summary_diff.csv", "text/csv", key=f"csv_sd_{selected_fp}_{sel_ue}_{sel_ur}")
+
+            with st.expander("Directional movement blocks (updated)"):
+                st.dataframe(premix_upd_blocks[premix_upd_blocks["Extruder"].eq(sel_ue) & premix_upd_blocks["Run Number"].eq(sel_ur)], width="stretch", hide_index=True, height=420)
+            with st.expander("Bidirectional L-to-R -> R-to-L pairing (updated)"):
+                st.dataframe(premix_upd_pairs[premix_upd_pairs["Extruder"].eq(sel_ue) & premix_upd_pairs["Run Number"].eq(sel_ur)], width="stretch", hide_index=True, height=420)
+            with st.expander("PLC state-machine volume & pressure sequence (updated)"):
+                st.dataframe(premix_upd_prediction[premix_upd_prediction["Extruder"].eq(sel_ue) & premix_upd_prediction["Run Number"].eq(sel_ur)], width="stretch", hide_index=True, height=450)
+
+            eu1, eu2 = st.columns(2)
+            eu1.download_button("Download premixing_updated Summary CSV", upd_sv.to_csv(index=False).encode("utf-8"), f"{bn}_ext_{sel_ue}_run_{sel_ur}_premixing_updated_summary.csv", "text/csv", key=f"csv_pu_{selected_fp}_{sel_ue}_{sel_ur}")
+            ukey = f"generated_html_premix_upd_{APP_SCHEMA_VERSION}_{selected_fp}_{style_sig}_{sel_ue}_r{sel_ur}_{umode}_{r_vol}"
+            if eu2.button("Prepare Interactive premixing_updated HTML", key=f"prepare_{ukey}"):
+                st.session_state[ukey] = create_editable_interactive_html(ufig)
+            if ukey in st.session_state:
+                eu2.download_button("Download Interactive premixing_updated HTML", st.session_state[ukey], f"{bn}_ext_{sel_ue}_run_{sel_ur}_premixing_updated_plot.html", "text/html", key=f"download_{ukey}", on_click="ignore")
+
+    elif active == "Diagnostics":
+        st.markdown("#### Assigned process page ranges")
+        st.dataframe(process_ranges, width="stretch", hide_index=True)
+        st.markdown("#### Page-level diagnostics")
+        st.dataframe(diagnostics, width="stretch", hide_index=True, height=400)
+        st.markdown("#### Rejected rows")
+        if rejected_rows.empty:
+            st.success("No timestamp rows were rejected.")
+        else:
+            st.dataframe(rejected_rows, width="stretch", hide_index=True, height=400)
+
+    safe_batch = safe_output_name(batch.get("Batch no.") or Path(selected_result["file_name"]).stem)
+    st.markdown("### Export files")
+    ex1, ex2 = st.columns(2)
+    excel_key = f"generated_excel_{result_key}"
+    if ex1.button("Prepare Selected Batch Excel", key=f"prepare_{excel_key}", width="stretch"):
+        with st.spinner("Preparing selected batch Excel workbook..."):
+            st.session_state[excel_key] = result_to_excel(selected_result)
+    if excel_key in st.session_state:
+        ex1.download_button(
+            "⬇️ Download Selected Batch Excel",
+            st.session_state[excel_key],
+            f"{safe_batch}_complete_process_extraction.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key=f"download_{excel_key}",
+            type="primary",
+            width="stretch",
+        )
+    ex2.info("To process the next PDF, select another file in the inventory and click **Process Selected Report**.")
+
+
+if __name__ == "__main__":
+    main()
