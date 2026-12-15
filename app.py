@@ -1227,7 +1227,432 @@ def reverse_predict_premixing_volume_step(
 # =============================================================================
 # UPDATED PREMIXING CALCULATIONS (PLC FLOWCHART STATE MACHINE FOR "premixing_updated")
 # =============================================================================
+def attach_premixing_plc_step_flags(paired_attempts, prepared_data):
+    """Tag each paired attempt with Appendix E PLC branch markers using exact log order.
 
+    Slices each attempt window by (Source Page, Source Line) rather than Date & Time
+    so same-second transitions (Steps 40, 70, 100, 110) are never missed or shifted.
+    """
+    flag_cols = [
+        "Step 40 Logged", "Step 70 Logged",
+        "Step 100 Logged", "Step 110 Logged",
+    ]
+    if paired_attempts.empty:
+        return paired_attempts.copy()
+
+    result = paired_attempts.copy()
+    for col in flag_cols:
+        result[col] = False
+
+    if prepared_data.empty:
+        return result
+
+    work = prepared_data.copy()
+    work["Normalized Step"] = (
+        work["Step Name"].fillna("").astype(str)
+        .str.replace(r"\s+", " ", regex=True)
+        .str.strip()
+        .str.casefold()
+    )
+
+    p_step40 = r"stop\s+accumulators.*premixing\s+pressure\s+reached|premixing\s+pressure\s+reached"
+    p_step70 = r"stop\s+accumulators.*void\s+reduction\s+pressure\s+reached|void\s+reduction\s+pressure\s+reached"
+    p_step100 = r"check\s+if\s+steps\s+are\s+done"
+    p_step110 = r"check\s+if\s+end\s+positions\s+are\s+reached"
+
+    for (extruder, run_number), attempt_group in result.groupby(
+        ["Extruder", "Run Number"], sort=True
+    ):
+        run_log = work[
+            work["Extruder"].eq(extruder) & work["Run Number"].eq(run_number)
+        ].sort_values(["Source Page", "Source Line"], kind="stable").reset_index(drop=True)
+        if run_log.empty:
+            continue
+
+        # Map each Directional Block ID to its first row index in run_log.
+        block_first_pos = (
+            run_log.dropna(subset=["Directional Block ID"])
+            .groupby("Directional Block ID", sort=False)
+            .apply(lambda g: int(g.index[0]), include_groups=False)
+            .to_dict()
+        )
+
+        ordered_idx = attempt_group.sort_values(
+            ["Start Date & Time", "Bidirectional Attempt ID"], kind="stable"
+        ).index.tolist()
+
+        for pos, row_idx in enumerate(ordered_idx):
+            first_block_id = result.loc[row_idx, "First Block ID"]
+            start_pos = block_first_pos.get(first_block_id)
+            if start_pos is None:
+                continue
+
+            if pos + 1 < len(ordered_idx):
+                next_block_id = result.loc[ordered_idx[pos + 1], "First Block ID"]
+                end_pos = block_first_pos.get(next_block_id, len(run_log))
+            else:
+                end_pos = len(run_log)
+
+            window_steps = run_log.iloc[start_pos:end_pos]["Normalized Step"]
+            if window_steps.empty:
+                continue
+
+            result.loc[row_idx, "Step 40 Logged"] = bool(
+                window_steps.str.contains(p_step40, regex=True).any()
+            )
+            result.loc[row_idx, "Step 70 Logged"] = bool(
+                window_steps.str.contains(p_step70, regex=True).any()
+            )
+            result.loc[row_idx, "Step 100 Logged"] = bool(
+                window_steps.str.contains(p_step100, regex=True).any()
+            )
+            result.loc[row_idx, "Step 110 Logged"] = bool(
+                window_steps.str.contains(p_step110, regex=True).any()
+            )
+
+    return result
+
+
+def reverse_predict_premixing_volume_step_updated(
+    paired_attempts,
+    step_volume_ml=PREMIXING_VOLUME_STEP_ML,
+    pressure_step_bar=PREMIXING_PRESSURE_STEP_BAR,
+    repeat_cycles=PREMIXING_REPEAT_CYCLES,
+    profiles_by_run=None,
+    initial_pressure_bar=None,
+    max_pressure_bar=PREMIXING_MAX_PRESSURE_BAR,
+):
+    """Appendix E (028500-SDS-06) exact PLC state-machine volume & pressure prediction.
+
+    Step 0:  Actual set volume = dV, Actual set pressure = dP, CurrentCycle = 1
+    Step 30: L-to-R target displacement = 1 * Actual set volume
+    Step 60: R-to-L target displacement = 2 * Actual set volume
+    Step 90: Both positions reached -> Step 110 (Volume += dV, Cycle = 1)
+             Else                   -> Step 100 (Cycle += 1; if > RepeatCycle: Pressure += dP, Cycle = 1)
+    """
+    if paired_attempts.empty:
+        return pd.DataFrame()
+
+    profiles_by_run = profiles_by_run or {}
+    output = []
+
+    for (extruder, run_number), attempts in paired_attempts.groupby(
+        ["Extruder", "Run Number"], sort=True
+    ):
+        run_profile = profiles_by_run.get((int(extruder), int(run_number)))
+        run_vol_step = float(
+            run_profile["volume_step_ml"] if run_profile else step_volume_ml
+        )
+        run_press_step = float(
+            run_profile["pressure_step_bar"] if run_profile else pressure_step_bar
+        )
+        run_repeats = int(
+            run_profile["repeat_cycles"] if run_profile else repeat_cycles
+        )
+        run_init_press = (
+            run_profile.get("initial_pressure_bar")
+            if run_profile else initial_pressure_bar
+        )
+        run_max_press = float(
+            (run_profile.get("max_pressure_bar") if run_profile else max_pressure_bar)
+            or PREMIXING_MAX_PRESSURE_BAR
+        )
+        if run_vol_step <= 0 or run_press_step <= 0 or run_repeats < 1:
+            raise ValueError(
+                f"Invalid Premixing recipe parameters for Extruder {extruder} Run {run_number}."
+            )
+
+        ordered = attempts.sort_values(
+            ["Start Date & Time", "Bidirectional Attempt ID"], kind="stable"
+        ).reset_index(drop=True)
+
+        valid_cycles = pd.to_numeric(
+            ordered["Actual Logged Cycle"], errors="coerce"
+        ).dropna().astype(int)
+        cycle_base = 0 if (not valid_cycles.empty and int(valid_cycles.min()) == 0) else 1
+        repeat_limit = (
+            run_repeats if cycle_base == 1
+            else (run_repeats if (not valid_cycles.empty and int(valid_cycles.max()) >= run_repeats)
+                  else max(0, run_repeats - 1))
+        )
+
+        # Tolerances for void-reduction / sampling quantization and loadcell overshoot.
+        vol_tol_ltr = max(1.5, 0.10 * run_vol_step)
+        vol_tol_rtl = max(2.5, 0.15 * run_vol_step)
+        press_overshoot_tol = max(3.0, 0.30 * run_press_step)
+        press_hit_tol = max(2.0, 0.20 * run_press_step)
+
+        # Step 0 initialization
+        volume_step_number = 1
+        volume_step_size = round(run_vol_step, 4)
+        current_pressure_step = (
+            float(run_init_press) if run_init_press is not None else float(run_press_step)
+        )
+
+        prev_state = None
+        for idx in range(len(ordered)):
+            row = ordered.iloc[idx]
+            attempt_number = idx + 1
+            actual_cycle = row["Actual Logged Cycle"]
+            current_cycle = int(actual_cycle) if pd.notna(actual_cycle) else None
+
+            actual_pressure = pd.to_numeric(
+                row["Maximum Actual Pressure (bar)"], errors="coerce"
+            )
+            actual_ltr = pd.to_numeric(row["L-to-R Pushed Volume (mL)"], errors="coerce")
+            actual_rtl = pd.to_numeric(row["R-to-L Pushed Volume (mL)"], errors="coerce")
+
+            step40 = bool(row.get("Step 40 Logged", False))
+            step70 = bool(row.get("Step 70 Logged", False))
+            step100 = bool(row.get("Step 100 Logged", False))
+            step110 = bool(row.get("Step 110 Logged", False))
+
+            pressure_stepped_up = False
+            volume_stepped_up = False
+            previous_cycle = prev_state["cycle"] if prev_state else None
+            decision_source = "Initial (Step 0)"
+
+            if attempt_number == 1:
+                rule = (
+                    f"Step 0: Actual set volume = {volume_step_size:g} mL, "
+                    f"Actual set pressure = {current_pressure_step:g} bar, Cycle = {cycle_base}"
+                )
+            else:
+                prev_v = prev_state["volume_step_size"]
+                prev_p = prev_state["pressure_step"]
+                prev_ltr = prev_state["ltr_vol"]
+                prev_rtl = prev_state["rtl_vol"]
+                prev_max_p = prev_state["max_pressure"]
+                prev_step40 = prev_state["step40"]
+                prev_step70 = prev_state["step70"]
+                prev_step100 = prev_state["step100"]
+                prev_step110 = prev_state["step110"]
+                prev_pressure_stopped = prev_step40 or prev_step70
+
+                cycle_incremented = (
+                    current_cycle is not None
+                    and previous_cycle is not None
+                    and current_cycle > previous_cycle
+                )
+                cycle_reset = (
+                    current_cycle is not None
+                    and previous_cycle is not None
+                    and current_cycle == cycle_base
+                    and previous_cycle >= cycle_base
+                )
+
+                # Priority 1: Explicit Step 110 logged -> Volume += dV
+                if prev_step110 and not prev_step100:
+                    volume_step_number += 1
+                    volume_step_size = round(volume_step_number * run_vol_step, 4)
+                    volume_stepped_up = True
+                    decision_source = "PLC Step 110"
+                    rule = (
+                        f"Step 110 logged: Volume +{run_vol_step:g} mL -> "
+                        f"{volume_step_size:g} mL; pressure unchanged ({current_pressure_step:g} bar)"
+                    )
+
+                # Priority 2: Explicit Step 100 or Step 40/70 pressure-stop logged
+                elif prev_step100 or prev_pressure_stopped:
+                    stop_tag = (
+                        "Step 100" if prev_step100
+                        else ("Step 40/70" if (prev_step40 and prev_step70)
+                              else ("Step 40" if prev_step40 else "Step 70"))
+                    )
+                    decision_source = f"PLC {stop_tag}"
+                    if cycle_incremented:
+                        rule = (
+                            f"{stop_tag} logged (Repeat): Cycle {previous_cycle} -> "
+                            f"{current_cycle}; volume and pressure unchanged"
+                        )
+                    elif cycle_reset:
+                        current_pressure_step = min(
+                            round(current_pressure_step + run_press_step, 4),
+                            run_max_press,
+                        )
+                        pressure_stepped_up = True
+                        rule = (
+                            f"{stop_tag} logged (Step 100 ELSE): Cycle {previous_cycle} -> "
+                            f"{current_cycle}; Pressure +{run_press_step:g} bar -> "
+                            f"{current_pressure_step:g} bar"
+                        )
+                    else:
+                        rule = f"{stop_tag} logged: volume and pressure unchanged"
+
+                # Priority 3: Telemetry fallback when fast PLC steps were not sampled
+                else:
+                    decision_source = "Cycle/Telemetry Fallback"
+                    expected_prev_ltr = prev_v
+                    expected_prev_rtl = 2.0 * prev_v
+
+                    # Step 90 requires BOTH Left (1*V) and Right (2*V) positions reached.
+                    ltr_reached = (
+                        pd.notna(prev_ltr) and prev_ltr >= (expected_prev_ltr - vol_tol_ltr)
+                    )
+                    rtl_reached = (
+                        pd.notna(prev_rtl) and prev_rtl >= (expected_prev_rtl - vol_tol_rtl)
+                    )
+                    prev_positions_reached = (
+                        bool(ltr_reached and rtl_reached)
+                        if (pd.notna(prev_ltr) and pd.notna(prev_rtl))
+                        else (bool(rtl_reached) if pd.notna(prev_rtl) else None)
+                    )
+
+                    prev_hit_pressure = (
+                        pd.notna(prev_max_p) and prev_max_p >= (prev_p - press_hit_tol)
+                    )
+                    curr_exceeds_pressure_cap = (
+                        pd.notna(actual_pressure)
+                        and prev_p < run_max_press
+                        and actual_pressure > (prev_p + press_overshoot_tol)
+                    )
+                    # Check L-to-R against 1*prev_v and R-to-L against 2*prev_v.
+                    curr_exceeds_old_volume = (
+                        (pd.notna(actual_ltr) and actual_ltr > (expected_prev_ltr + vol_tol_ltr))
+                        or (pd.notna(actual_rtl) and actual_rtl > (expected_prev_rtl + vol_tol_rtl))
+                    )
+
+                    if cycle_incremented:
+                        rule = (
+                            f"Step 100 (Repeat): Cycle {previous_cycle} -> {current_cycle}; "
+                            "volume and pressure unchanged"
+                        )
+                    elif cycle_reset and previous_cycle < repeat_limit:
+                        volume_step_number += 1
+                        volume_step_size = round(volume_step_number * run_vol_step, 4)
+                        volume_stepped_up = True
+                        rule = (
+                            f"Step 110 (Volume +{run_vol_step:g} mL -> {volume_step_size:g} mL): "
+                            f"Cycle {previous_cycle} -> {current_cycle} before repeat limit ({repeat_limit})"
+                        )
+                    elif cycle_reset and previous_cycle >= repeat_limit:
+                        if curr_exceeds_pressure_cap and not curr_exceeds_old_volume:
+                            take_step_100_else = True
+                            reason = f"next pressure {actual_pressure:.1f} bar > prior {prev_p:g} bar"
+                        elif curr_exceeds_old_volume and not curr_exceeds_pressure_cap:
+                            take_step_100_else = False
+                            reason = (
+                                f"next stroke exceeded prior 1xV/2xV "
+                                f"({expected_prev_ltr:g}/{expected_prev_rtl:g} mL)"
+                            )
+                        elif prev_positions_reached is True:
+                            take_step_100_else = False
+                            reason = (
+                                f"prior L-to-R ({prev_ltr:.1f} mL) & R-to-L ({prev_rtl:.1f} mL) "
+                                f"reached 1xV/2xV ({expected_prev_ltr:g}/{expected_prev_rtl:g} mL)"
+                            )
+                        elif not prev_hit_pressure and pd.notna(prev_max_p):
+                            take_step_100_else = False
+                            reason = f"prior pressure ({prev_max_p:.1f} bar) below setpoint ({prev_p:g} bar)"
+                        else:
+                            take_step_100_else = True
+                            reason = f"prior positions not reached at repeat limit ({repeat_limit})"
+
+                        if take_step_100_else:
+                            current_pressure_step = min(
+                                round(current_pressure_step + run_press_step, 4),
+                                run_max_press,
+                            )
+                            pressure_stepped_up = True
+                            rule = (
+                                f"Step 100 ELSE (Pressure +{run_press_step:g} bar -> "
+                                f"{current_pressure_step:g} bar): {reason}"
+                            )
+                        else:
+                            volume_step_number += 1
+                            volume_step_size = round(volume_step_number * run_vol_step, 4)
+                            volume_stepped_up = True
+                            rule = (
+                                f"Step 110 (Volume +{run_vol_step:g} mL -> "
+                                f"{volume_step_size:g} mL): {reason}"
+                            )
+                    else:
+                        if curr_exceeds_pressure_cap and not curr_exceeds_old_volume:
+                            current_pressure_step = min(
+                                round(current_pressure_step + run_press_step, 4),
+                                run_max_press,
+                            )
+                            pressure_stepped_up = True
+                            rule = "Step 100 ELSE (Fallback - pressure exceeded prior setpoint)"
+                        elif prev_positions_reached is True or curr_exceeds_old_volume:
+                            volume_step_number += 1
+                            volume_step_size = round(volume_step_number * run_vol_step, 4)
+                            volume_stepped_up = True
+                            rule = "Step 110 (Fallback - prior 1xV/2xV reached)"
+                        else:
+                            rule = "Same volume and pressure step (cycle sequence review)"
+
+            expected_ltr = round(volume_step_size, 4)
+            expected_rtl = round(2.0 * volume_step_size, 4)
+            ltr_difference = (
+                actual_ltr - expected_ltr
+                if pd.notna(actual_ltr) and pd.notna(expected_ltr)
+                else np.nan
+            )
+            rtl_difference = (
+                actual_rtl - expected_rtl
+                if pd.notna(actual_rtl) and pd.notna(expected_rtl)
+                else np.nan
+            )
+            measured_set_vol = (
+                round(float(actual_rtl) / 2.0, 2)
+                if pd.notna(actual_rtl)
+                else (round(float(actual_ltr), 2) if pd.notna(actual_ltr) else np.nan)
+            )
+            curr_positions_reached = (
+                "No (Step 40/70)" if (step40 or step70)
+                else "Yes (Step 110)" if step110
+                else "Yes" if (
+                    pd.notna(actual_ltr) and pd.notna(actual_rtl)
+                    and actual_ltr >= (expected_ltr - vol_tol_ltr)
+                    and actual_rtl >= (expected_rtl - vol_tol_rtl)
+                )
+                else "No" if (pd.notna(actual_ltr) or pd.notna(actual_rtl))
+                else "Unknown"
+            )
+
+            output.append({
+                **row.to_dict(),
+                "Attempt Number": attempt_number,
+                "Previous Logged Cycle": previous_cycle,
+                "Detected Cycle Base": cycle_base,
+                "Decision Source": decision_source,
+                "Volume step size (mL)": volume_step_size,
+                "Volume Step Number": volume_step_number,
+                "Measured Set Volume (R-to-L / 2, mL)": measured_set_vol,
+                "Pressure Step (bar)": current_pressure_step,
+                "Selected Premixing Step Volume (mL)": run_vol_step,
+                "Selected Pressure Step (bar)": run_press_step,
+                "Selected Repeat Cycles": run_repeats,
+                "Volume Step Rule": rule,
+                "Volume Stepped Up": "Yes" if volume_stepped_up else "No",
+                "Pressure Stepped Up": "Yes" if pressure_stepped_up else "No",
+                "Actual Maximum Pressure (bar)": actual_pressure,
+                "Normalized Maximum Pressure (bar)": normalize_premixing_pressure(actual_pressure),
+                "Expected L-to-R Volume (1xV, mL)": expected_ltr,
+                "Actual Left Volume (mL)": actual_ltr,
+                "Left Volume Difference (mL)": ltr_difference,
+                "Expected R-to-L Volume (2xV, mL)": expected_rtl,
+                "Actual R-to-L Volume (mL)": actual_rtl,
+                "R-to-L Volume Difference (mL)": rtl_difference,
+                "Positions Left + Right Reached": curr_positions_reached,
+            })
+
+            prev_state = {
+                "cycle": current_cycle,
+                "volume_step_size": volume_step_size,
+                "pressure_step": current_pressure_step,
+                "ltr_vol": actual_ltr,
+                "rtl_vol": actual_rtl,
+                "max_pressure": actual_pressure,
+                "step40": step40,
+                "step70": step70,
+                "step100": step100,
+                "step110": step110,
+            }
+
+    return pd.DataFrame(output)
+    
 def prepare_premixing_engineering_data_updated(premixing_data):
     """Identify Premixing Step 30 (L-to-R) and Step 60 (R-to-L) blocks per run.
 
