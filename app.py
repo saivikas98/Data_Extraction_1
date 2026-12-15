@@ -24,7 +24,7 @@ MAX_UPLOAD_FILES = 20
 CACHE_TTL_SECONDS = 1800
 CACHE_MAX_REPORTS = 20
 EXCEL_WIDTH_SAMPLE_ROWS = 500
-APP_SCHEMA_VERSION = "2026.12.15-premixing-updated-v49"
+APP_SCHEMA_VERSION = "2026.12.15-premixing-updated-diff-v50"
 DATE = r"\d{2}/\d{2}/\d{4}"
 TIME = r"\d{2}:\d{2}:\d{2}"
 DATALOG_COLUMNS = {
@@ -67,6 +67,7 @@ PREMIXING_CYLINDER_AREA_MM2 = np.pi * PREMIXING_CYLINDER_DIAMETER_MM ** 2 / 4
 PREMIXING_VOLUME_PER_MM_ML = PREMIXING_CYLINDER_AREA_MM2 / 1000
 PREMIXING_SPEED_DIRECTION_TOLERANCE = 0.005
 PREMIXING_MIN_BLOCK_VOLUME_ML = 0.5  # Ignore servo-noise micro-movements in updated logic
+PREMIXING_COMPARE_TIME_TOL_SEC = 15.0
 
 
 def parse_dt(value):
@@ -103,6 +104,15 @@ def _nan_safe_max(a, b):
 def _nan_safe_min(a, b):
     vals = [float(v) for v in (a, b) if pd.notna(v)]
     return min(vals) if vals else np.nan
+
+
+def _values_differ(val_a, val_b, tol=1e-3):
+    a_na, b_na = pd.isna(val_a), pd.isna(val_b)
+    if a_na and b_na:
+        return False
+    if a_na != b_na:
+        return True
+    return not math.isclose(float(val_a), float(val_b), abs_tol=tol)
 
 
 def extract_page_layout_pymupdf(page):
@@ -1815,6 +1825,370 @@ def build_premixing_volume_step_summary(prediction):
     ).reset_index(drop=True)
 
 
+# =============================================================================
+# SIDE-BY-SIDE COMPARISON (PRESENT vs. UPDATED PLC FLOWCHART LOGIC)
+# =============================================================================
+
+def build_premixing_attempt_comparison(present_pred, updated_pred):
+    """Align Present vs. Updated Premixing attempts by time overlap/proximity and flag diffs."""
+    columns = [
+        "Extruder", "Run Number", "Start Date & Time", "Difference Type",
+        "Logged Cycle (Present)", "Logged Cycle (Updated)",
+        "Attempt # (Present)", "Attempt # (Updated)",
+        "Volume Step (Present, mL)", "Volume Step (Updated, mL)", "Volume Diff (mL)",
+        "Pressure Step (Present, bar)", "Pressure Step (Updated, bar)", "Pressure Diff (bar)",
+        "Actual Max Pressure (bar)", "L-to-R Vol (Updated, mL)", "R-to-L Vol (Updated, mL)",
+        "Rule (Present)", "Rule (Updated)",
+    ]
+    pres_empty = present_pred is None or present_pred.empty
+    upd_empty = updated_pred is None or updated_pred.empty
+    if pres_empty and upd_empty:
+        return pd.DataFrame(columns=columns)
+
+    keys = set()
+    if not pres_empty:
+        keys.update(
+            zip(
+                present_pred["Extruder"].astype(int),
+                present_pred["Run Number"].astype(int),
+            )
+        )
+    if not upd_empty:
+        keys.update(
+            zip(
+                updated_pred["Extruder"].astype(int),
+                updated_pred["Run Number"].astype(int),
+            )
+        )
+
+    rows = []
+    for extruder, run_number in sorted(keys):
+        p_df = (
+            present_pred[
+                present_pred["Extruder"].eq(extruder)
+                & present_pred["Run Number"].eq(run_number)
+            ].sort_values(["Start Date & Time", "Attempt Number"], kind="stable").reset_index(drop=True)
+            if not pres_empty else pd.DataFrame()
+        )
+        u_df = (
+            updated_pred[
+                updated_pred["Extruder"].eq(extruder)
+                & updated_pred["Run Number"].eq(run_number)
+            ].sort_values(["Start Date & Time", "Attempt Number"], kind="stable").reset_index(drop=True)
+            if not upd_empty else pd.DataFrame()
+        )
+
+        # Build candidate 1-to-1 alignment pairs using time-interval overlap or <= 15s proximity.
+        candidates = []
+        for u_idx, u_row in u_df.iterrows():
+            u_start = u_row["Start Date & Time"]
+            u_end = u_row["End Date & Time"]
+            for p_idx, p_row in p_df.iterrows():
+                p_start = p_row["Start Date & Time"]
+                p_end = p_row["End Date & Time"]
+                if pd.isna(u_start) or pd.isna(p_start):
+                    continue
+                start_diff = abs((u_start - p_start).total_seconds())
+                overlaps = (
+                    pd.notna(u_end)
+                    and pd.notna(p_end)
+                    and max(u_start, p_start) <= min(u_end, p_end)
+                )
+                if not overlaps and start_diff > PREMIXING_COMPARE_TIME_TOL_SEC:
+                    continue
+                end_diff = (
+                    abs((u_end - p_end).total_seconds())
+                    if pd.notna(u_end) and pd.notna(p_end)
+                    else start_diff
+                )
+                same_cycle = (
+                    pd.notna(u_row["Actual Logged Cycle"])
+                    and pd.notna(p_row["Actual Logged Cycle"])
+                    and int(u_row["Actual Logged Cycle"]) == int(p_row["Actual Logged Cycle"])
+                )
+                candidates.append((
+                    0 if overlaps else 1,
+                    start_diff,
+                    end_diff,
+                    0 if same_cycle else 1,
+                    u_idx,
+                    p_idx,
+                ))
+
+        candidates.sort()
+        used_u, used_p = set(), set()
+        aligned_pairs = []
+        for _, _, _, _, u_idx, p_idx in candidates:
+            if u_idx in used_u or p_idx in used_p:
+                continue
+            used_u.add(u_idx)
+            used_p.add(p_idx)
+            aligned_pairs.append((p_df.iloc[p_idx], u_df.iloc[u_idx]))
+
+        for p_idx in range(len(p_df)):
+            if p_idx not in used_p:
+                aligned_pairs.append((p_df.iloc[p_idx], None))
+        for u_idx in range(len(u_df)):
+            if u_idx not in used_u:
+                aligned_pairs.append((None, u_df.iloc[u_idx]))
+
+        run_rows = []
+        for p_row, u_row in aligned_pairs:
+            p_vol = p_row["Volume step size (mL)"] if p_row is not None else np.nan
+            u_vol = u_row["Volume step size (mL)"] if u_row is not None else np.nan
+            p_press = p_row["Pressure Step (bar)"] if p_row is not None else np.nan
+            u_press = u_row["Pressure Step (bar)"] if u_row is not None else np.nan
+
+            if p_row is None:
+                diff_type = "Updated Only"
+            elif u_row is None:
+                diff_type = "Present Only"
+            else:
+                vol_differs = _values_differ(p_vol, u_vol)
+                press_differs = _values_differ(p_press, u_press)
+                if vol_differs and press_differs:
+                    diff_type = "Volume & Pressure Diff"
+                elif vol_differs:
+                    diff_type = "Volume Diff"
+                elif press_differs:
+                    diff_type = "Pressure Diff"
+                else:
+                    diff_type = "Match"
+
+            vol_delta = (
+                round(float(u_vol) - float(p_vol), 4)
+                if pd.notna(u_vol) and pd.notna(p_vol)
+                else np.nan
+            )
+            press_delta = (
+                round(float(u_press) - float(p_press), 4)
+                if pd.notna(u_press) and pd.notna(p_press)
+                else np.nan
+            )
+            start_ts = (
+                u_row["Start Date & Time"]
+                if u_row is not None and pd.notna(u_row["Start Date & Time"])
+                else (p_row["Start Date & Time"] if p_row is not None else pd.NaT)
+            )
+            actual_max_p = (
+                u_row["Actual Maximum Pressure (bar)"]
+                if u_row is not None
+                else p_row["Actual Maximum Pressure (bar)"]
+            )
+
+            run_rows.append({
+                "Extruder": extruder,
+                "Run Number": run_number,
+                "Start Date & Time": start_ts,
+                "Difference Type": diff_type,
+                "Logged Cycle (Present)": p_row["Actual Logged Cycle"] if p_row is not None else pd.NA,
+                "Logged Cycle (Updated)": u_row["Actual Logged Cycle"] if u_row is not None else pd.NA,
+                "Attempt # (Present)": int(p_row["Attempt Number"]) if p_row is not None else pd.NA,
+                "Attempt # (Updated)": int(u_row["Attempt Number"]) if u_row is not None else pd.NA,
+                "Volume Step (Present, mL)": p_vol,
+                "Volume Step (Updated, mL)": u_vol,
+                "Volume Diff (mL)": vol_delta,
+                "Pressure Step (Present, bar)": p_press,
+                "Pressure Step (Updated, bar)": u_press,
+                "Pressure Diff (bar)": press_delta,
+                "Actual Max Pressure (bar)": actual_max_p,
+                "L-to-R Vol (Updated, mL)": (
+                    u_row["L-to-R Pushed Volume (mL)"] if u_row is not None else np.nan
+                ),
+                "R-to-L Vol (Updated, mL)": (
+                    u_row["R-to-L Pushed Volume (mL)"] if u_row is not None else np.nan
+                ),
+                "Rule (Present)": p_row["Volume Step Rule"] if p_row is not None else "",
+                "Rule (Updated)": u_row["Volume Step Rule"] if u_row is not None else "",
+            })
+
+        run_frame = pd.DataFrame(run_rows, columns=columns)
+        if not run_frame.empty:
+            run_frame = run_frame.sort_values(
+                ["Start Date & Time", "Attempt # (Updated)", "Attempt # (Present)"],
+                kind="stable",
+                na_position="last",
+            )
+            rows.append(run_frame)
+
+    if not rows:
+        return pd.DataFrame(columns=columns)
+    return pd.concat(rows, ignore_index=True)
+
+
+def build_premixing_summary_comparison(present_summary, updated_summary):
+    """Compare Present vs. Updated Volume-Step summaries side-by-side."""
+    columns = [
+        "Extruder", "Run Number", "Volume Step (mL)", "Difference Type",
+        "Attempts (Present)", "Attempts (Updated)", "Attempts Diff",
+        "Pressure Step (Present, bar)", "Pressure Step (Updated, bar)", "Pressure Step Diff (bar)",
+        "Max Loadcell Left (Present, bar)", "Max Loadcell Left (Updated, bar)",
+        "Max Loadcell Right (Present, bar)", "Max Loadcell Right (Updated, bar)",
+    ]
+    pres_empty = present_summary is None or present_summary.empty
+    upd_empty = updated_summary is None or updated_summary.empty
+    if pres_empty and upd_empty:
+        return pd.DataFrame(columns=columns)
+
+    left = (
+        present_summary.copy()
+        if not pres_empty else pd.DataFrame(columns=[
+            "Extruder", "Run Number", "Volume Step (mL)", "Attempts",
+            "Max Loadcell Left (bar)", "Max Loadcell Right (bar)", "Pressure Step (bar)",
+        ])
+    )
+    right = (
+        updated_summary.copy()
+        if not upd_empty else pd.DataFrame(columns=[
+            "Extruder", "Run Number", "Volume Step (mL)", "Attempts",
+            "Max Loadcell Left (bar)", "Max Loadcell Right (bar)", "Pressure Step (bar)",
+        ])
+    )
+    left["Volume Step (mL)"] = pd.to_numeric(left["Volume Step (mL)"], errors="coerce").round(4)
+    right["Volume Step (mL)"] = pd.to_numeric(right["Volume Step (mL)"], errors="coerce").round(4)
+
+    merged = pd.merge(
+        left[[
+            "Extruder", "Run Number", "Volume Step (mL)", "Attempts",
+            "Pressure Step (bar)", "Max Loadcell Left (bar)", "Max Loadcell Right (bar)",
+        ]],
+        right[[
+            "Extruder", "Run Number", "Volume Step (mL)", "Attempts",
+            "Pressure Step (bar)", "Max Loadcell Left (bar)", "Max Loadcell Right (bar)",
+        ]],
+        on=["Extruder", "Run Number", "Volume Step (mL)"],
+        how="outer",
+        suffixes=(" (Present)", " (Updated)"),
+    ).sort_values(["Extruder", "Run Number", "Volume Step (mL)"]).reset_index(drop=True)
+
+    diff_types = []
+    for _, row in merged.iterrows():
+        p_att = row["Attempts (Present)"]
+        u_att = row["Attempts (Updated)"]
+        p_pr = row["Pressure Step (bar) (Present)"]
+        u_pr = row["Pressure Step (bar) (Updated)"]
+        if pd.isna(p_att):
+            diff_types.append("Updated Only")
+        elif pd.isna(u_att):
+            diff_types.append("Present Only")
+        else:
+            att_diff = _values_differ(p_att, u_att)
+            pr_diff = _values_differ(p_pr, u_pr)
+            if att_diff and pr_diff:
+                diff_types.append("Attempts & Pressure Diff")
+            elif att_diff:
+                diff_types.append("Attempts Diff")
+            elif pr_diff:
+                diff_types.append("Pressure Diff")
+            else:
+                diff_types.append("Match")
+
+    result = pd.DataFrame({
+        "Extruder": merged["Extruder"].astype(int),
+        "Run Number": merged["Run Number"].astype(int),
+        "Volume Step (mL)": merged["Volume Step (mL)"],
+        "Difference Type": diff_types,
+        "Attempts (Present)": merged["Attempts (Present)"],
+        "Attempts (Updated)": merged["Attempts (Updated)"],
+        "Attempts Diff": merged["Attempts (Updated)"] - merged["Attempts (Present)"],
+        "Pressure Step (Present, bar)": merged["Pressure Step (bar) (Present)"],
+        "Pressure Step (Updated, bar)": merged["Pressure Step (bar) (Updated)"],
+        "Pressure Step Diff (bar)": (
+            merged["Pressure Step (bar) (Updated)"] - merged["Pressure Step (bar) (Present)"]
+        ),
+        "Max Loadcell Left (Present, bar)": merged["Max Loadcell Left (bar) (Present)"],
+        "Max Loadcell Left (Updated, bar)": merged["Max Loadcell Left (bar) (Updated)"],
+        "Max Loadcell Right (Present, bar)": merged["Max Loadcell Right (bar) (Present)"],
+        "Max Loadcell Right (Updated, bar)": merged["Max Loadcell Right (bar) (Updated)"],
+    }, columns=columns)
+    return result
+
+
+def style_premixing_attempt_comparison(df):
+    """Apply cell-level color highlighting to Volume Step, Pressure Step, and unmatched diffs."""
+    clean = df.reset_index(drop=True)
+    vol_cols = {"Volume Step (Present, mL)", "Volume Step (Updated, mL)", "Volume Diff (mL)"}
+    press_cols = {"Pressure Step (Present, bar)", "Pressure Step (Updated, bar)", "Pressure Diff (bar)"}
+
+    def highlight_row(row):
+        diff_type = str(row.get("Difference Type", "Match"))
+        styles = [""] * len(row)
+        for idx, col in enumerate(row.index):
+            if diff_type in {"Present Only", "Updated Only"}:
+                styles[idx] = "background-color: #CFE2FF; color: #084298; font-weight: 600;"
+            elif diff_type == "Match":
+                if col == "Difference Type":
+                    styles[idx] = "background-color: #D1E7DD; color: #0F5132; font-weight: 600;"
+            else:
+                if "Volume" in diff_type and col in vol_cols:
+                    styles[idx] = "background-color: #FFF3CD; color: #664D03; font-weight: 700;"
+                elif "Pressure" in diff_type and col in press_cols:
+                    styles[idx] = "background-color: #F8D7DA; color: #842029; font-weight: 700;"
+                elif col == "Difference Type":
+                    if "Volume" in diff_type and "Pressure" in diff_type:
+                        styles[idx] = "background-color: #F5C2C7; color: #58151C; font-weight: 700;"
+                    elif "Volume" in diff_type:
+                        styles[idx] = "background-color: #FFF3CD; color: #664D03; font-weight: 700;"
+                    elif "Pressure" in diff_type:
+                        styles[idx] = "background-color: #F8D7DA; color: #842029; font-weight: 700;"
+        return styles
+
+    fmt = {
+        "Volume Step (Present, mL)": "{:.2f}",
+        "Volume Step (Updated, mL)": "{:.2f}",
+        "Volume Diff (mL)": "{:+.2f}",
+        "Pressure Step (Present, bar)": "{:.1f}",
+        "Pressure Step (Updated, bar)": "{:.1f}",
+        "Pressure Diff (bar)": "{:+.1f}",
+        "Actual Max Pressure (bar)": "{:.2f}",
+        "L-to-R Vol (Updated, mL)": "{:.2f}",
+        "R-to-L Vol (Updated, mL)": "{:.2f}",
+    }
+    return clean.style.apply(highlight_row, axis=1).format(fmt, na_rep="—")
+
+
+def style_premixing_summary_comparison(df):
+    """Apply cell-level highlighting to Volume-Step summary differences."""
+    clean = df.reset_index(drop=True)
+    att_cols = {"Attempts (Present)", "Attempts (Updated)", "Attempts Diff"}
+    press_cols = {
+        "Pressure Step (Present, bar)", "Pressure Step (Updated, bar)", "Pressure Step Diff (bar)"
+    }
+
+    def highlight_row(row):
+        diff_type = str(row.get("Difference Type", "Match"))
+        styles = [""] * len(row)
+        for idx, col in enumerate(row.index):
+            if diff_type in {"Present Only", "Updated Only"}:
+                styles[idx] = "background-color: #CFE2FF; color: #084298; font-weight: 600;"
+            elif diff_type == "Match":
+                if col == "Difference Type":
+                    styles[idx] = "background-color: #D1E7DD; color: #0F5132; font-weight: 600;"
+            else:
+                if "Attempts" in diff_type and col in att_cols:
+                    styles[idx] = "background-color: #FFF3CD; color: #664D03; font-weight: 700;"
+                elif "Pressure" in diff_type and col in press_cols:
+                    styles[idx] = "background-color: #F8D7DA; color: #842029; font-weight: 700;"
+                elif col == "Difference Type":
+                    styles[idx] = "background-color: #F8D7DA; color: #842029; font-weight: 700;"
+        return styles
+
+    fmt = {
+        "Volume Step (mL)": "{:.2f}",
+        "Attempts (Present)": "{:.0f}",
+        "Attempts (Updated)": "{:.0f}",
+        "Attempts Diff": "{:+.0f}",
+        "Pressure Step (Present, bar)": "{:.1f}",
+        "Pressure Step (Updated, bar)": "{:.1f}",
+        "Pressure Step Diff (bar)": "{:+.1f}",
+        "Max Loadcell Left (Present, bar)": "{:.2f}",
+        "Max Loadcell Left (Updated, bar)": "{:.2f}",
+        "Max Loadcell Right (Present, bar)": "{:.2f}",
+        "Max Loadcell Right (Updated, bar)": "{:.2f}",
+    }
+    return clean.style.apply(highlight_row, axis=1).format(fmt, na_rep="—")
+
+
 def create_premixing_volume_step_plot(
     summary, extruder, run_number, batch_number,
     pressure_mode="Actual Max Pressure",
@@ -2874,6 +3248,7 @@ def make_excel(
     premix_prediction, premix_summary,
     premix_updated_prepared, premix_updated_blocks, premix_updated_pairs,
     premix_updated_prediction, premix_updated_summary,
+    premix_attempt_comparison, premix_summary_comparison,
 ):
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
@@ -2896,6 +3271,8 @@ def make_excel(
             ("Premix Upd Bidirectional", premix_updated_pairs),
             ("Premix Upd Prediction", premix_updated_prediction),
             ("Premix Upd Volume Summary", premix_updated_summary),
+            ("Premix Diff Attempts", premix_attempt_comparison),
+            ("Premix Diff Summary", premix_summary_comparison),
             ("Datalog Diagnostics", diagnostics),
             ("Rejected Rows", rejected),
         ]
@@ -2917,7 +3294,7 @@ def make_excel(
     max_entries=CACHE_MAX_REPORTS,
 )
 def process_uploaded_report(file_name, pdf_bytes, schema_version, extraction_engine):
-    """Extract one PDF and run all stage analyses, including both Premixing engines."""
+    """Extract one PDF and run all stage analyses, including both Premixing engines and diffs."""
     _ = schema_version
     overall_start = time.perf_counter()
     stage_timings = []
@@ -3048,1378 +3425,4 @@ def process_uploaded_report(file_name, pdf_bytes, schema_version, extraction_eng
             "Extruder", "Run Number", "Bidirectional Attempt ID",
             "Volume step size (mL)", "Pressure Step (bar)", "Volume Step Rule",
         ]].drop_duplicates(["Extruder", "Run Number", "Bidirectional Attempt ID"])
-        premix_updated_pairs = premix_updated_pairs.merge(
-            upd_volume_step_map,
-            on=["Extruder", "Run Number", "Bidirectional Attempt ID"],
-            how="left",
-        )
-    premix_updated_summary = build_premixing_volume_step_summary(premix_updated_prediction)
-    record_timing(
-        "Premixing calculations (updated)", stage_start,
-        f"{len(premixing_data):,} input rows | {len(premix_updated_prediction):,} attempts",
-    )
-
-    stage_start = time.perf_counter()
-    result = {
-        "file_name": file_name,
-        "page_count": page_count,
-        "batch": batch,
-        "overview": overview,
-        "summaries": summaries,
-        "settings": settings,
-        "datalog": datalog,
-        "diagnostics": diagnostics,
-        "rejected_rows": rejected_rows,
-        "process_ranges": process_ranges,
-        "wetting_rise_table": wetting_rise_table,
-        "mixing_pressure_table": mixing_pressure_table,
-        "blending_pressure_table": blending_pressure_table,
-        "premix_prepared": premix_prepared,
-        "premix_blocks": premix_blocks,
-        "premix_pairs": premix_pairs,
-        "premix_prediction": premix_prediction,
-        "premix_summary": premix_summary,
-        "premix_updated_prepared": premix_updated_prepared,
-        "premix_updated_blocks": premix_updated_blocks,
-        "premix_updated_pairs": premix_updated_pairs,
-        "premix_updated_prediction": premix_updated_prediction,
-        "premix_updated_summary": premix_updated_summary,
-        "premixing_recipe_values": premixing_recipe_values,
-        "premixing_step_volume_ml": float(premixing_recipe_values["volume_step_ml"]),
-    }
-    record_timing("Result packaging", stage_start, "Prepared tables for review and export")
-
-    total_elapsed = time.perf_counter() - overall_start
-    stage_timings.append({
-        "Processing Stage": "TOTAL PROCESSING TIME",
-        "Elapsed Time (s)": round(total_elapsed, 3),
-        "Elapsed Time": (
-            f"{total_elapsed / 60:.2f} min" if total_elapsed >= 60
-            else f"{total_elapsed:.2f} sec"
-        ),
-        "Details": f"{page_count:,} PDF pages processed",
-    })
-    result["processing_timings"] = pd.DataFrame(stage_timings)
-    result["total_processing_seconds"] = round(total_elapsed, 3)
-    return result
-
-
-def result_to_excel(result):
-    """Create the complete Excel workbook for one processed report."""
-    return make_excel(
-        result["batch"], result["overview"], result["summaries"],
-        result["settings"], result["datalog"], result["diagnostics"],
-        result["rejected_rows"], result["process_ranges"],
-        result["wetting_rise_table"], result["mixing_pressure_table"],
-        result["blending_pressure_table"], result["premix_prepared"],
-        result["premix_blocks"], result["premix_pairs"],
-        result["premix_prediction"], result["premix_summary"],
-        result["premix_updated_prepared"], result["premix_updated_blocks"],
-        result["premix_updated_pairs"], result["premix_updated_prediction"],
-        result["premix_updated_summary"],
-    )
-
-
-def safe_output_name(value):
-    """Create a filesystem-safe output name."""
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(value)).strip("._")
-    return cleaned or "batch"
-
-
-def uploaded_report_fingerprint(uploaded_file):
-    """Stable SHA-256 identifier cached per upload instance to prevent collisions."""
-    cache = st.session_state.setdefault("upload_fingerprints", {})
-    cache_key = getattr(uploaded_file, "file_id", None) or (
-        uploaded_file.name, uploaded_file.size
-    )
-    if cache_key not in cache:
-        digest = hashlib.sha256(uploaded_file.getvalue()).hexdigest()[:16]
-        cache[cache_key] = f"{safe_output_name(Path(uploaded_file.name).stem)}_{digest}"
-    return cache[cache_key]
-
-
-def main():
-    if st.session_state.get("active_app_schema_version") != APP_SCHEMA_VERSION:
-        st.cache_data.clear()
-        st.session_state["active_app_schema_version"] = APP_SCHEMA_VERSION
-        for state_key in (
-            "pdf_processing_status",
-            "pdf_processing_errors",
-            "upload_fingerprints",
-        ):
-            st.session_state.pop(state_key, None)
-
-    st.title("🧪 Complete Batch Process Report Extractor")
-    st.caption(
-        "Upload and analyze one or more batch-cycle PDF reports. Each file is "
-        "processed independently so a failure in one report does not stop the others."
-    )
-    graph_font_family, graph_font_size = graph_display_controls()
-    style_sig = graph_style_signature(graph_font_family, graph_font_size)
-
-    extraction_engine = st.selectbox(
-        "PDF extraction engine",
-        options=[
-            "Fastest - Poppler pdftotext",
-            "Ultra Fast - PyMuPDF text",
-            "Layout - PyMuPDF words",
-            "Compatibility - pypdf",
-        ],
-        index=0,
-        help=(
-            "Fastest Poppler is recommended for very large reports. The app "
-            "automatically falls back to PyMuPDF if Poppler cannot read a file."
-        ),
-    )
-
-    if extraction_engine == "Ultra Fast - PyMuPDF text":
-        st.info(
-            "PyMuPDF reduced the 4,874-page report to about 2.5 minutes. For "
-            "additional improvement, use Fastest - Poppler pdftotext."
-        )
-    if extraction_engine == "Compatibility - pypdf":
-        st.warning(
-            "Compatibility - pypdf is very slow for large reports. Select "
-            "Fastest - Poppler pdftotext or Ultra Fast - PyMuPDF text unless "
-            "the fast output is incorrect."
-        )
-
-    st.markdown("### Premixing recipe configuration")
-    st.info(
-        "Volume step size, pressure step size, and repeat cycle are read directly "
-        "from the extracted PREMIXING recipe settings for the selected report."
-    )
-
-    uploaded_files = st.file_uploader(
-        "Upload Batch Cycle Report PDFs",
-        type=["pdf"],
-        accept_multiple_files=True,
-        help="Select one or more PDF batch reports.",
-    )
-    if not uploaded_files:
-        st.info("Upload one or more batch-report PDFs to begin.")
-        st.stop()
-
-    if len(uploaded_files) > MAX_UPLOAD_FILES:
-        st.error(
-            f"Upload a maximum of {MAX_UPLOAD_FILES} PDF reports per processing run."
-        )
-        st.stop()
-
-    st.caption(
-        f"Selected {len(uploaded_files)} file(s). "
-        f"Maximum allowed per processing run: {MAX_UPLOAD_FILES} files."
-    )
-
-    if "pdf_processing_status" not in st.session_state:
-        st.session_state["pdf_processing_status"] = {}
-    if "pdf_processing_errors" not in st.session_state:
-        st.session_state["pdf_processing_errors"] = {}
-
-    inventory_rows = []
-    file_options = {}
-    file_fingerprints = {}
-    file_status_keys = {}
-    for file_index, uploaded_file in enumerate(uploaded_files, start=1):
-        display_label = f"{file_index:02d}. {uploaded_file.name}"
-        fingerprint = uploaded_report_fingerprint(uploaded_file)
-        status_key = f"{fingerprint}|{extraction_engine}|{APP_SCHEMA_VERSION}"
-        file_options[display_label] = uploaded_file
-        file_fingerprints[display_label] = fingerprint
-        file_status_keys[display_label] = status_key
-        current_status = st.session_state["pdf_processing_status"].get(
-            status_key, "Ready to process"
-        )
-        inventory_rows.append({
-            "No.": file_index,
-            "File Name": uploaded_file.name,
-            "File Size (MB)": round(uploaded_file.size / (1024 * 1024), 2),
-            "Status": current_status,
-        })
-
-    st.markdown("### Uploaded file inventory")
-    st.dataframe(
-        pd.DataFrame(inventory_rows),
-        width="stretch",
-        hide_index=True,
-    )
-
-    selected_label = st.selectbox(
-        "Select one PDF to process",
-        options=list(file_options),
-        key="selected_pdf_to_process",
-    )
-    selected_upload = file_options[selected_label]
-    selected_fingerprint = file_fingerprints[selected_label]
-    selected_status_key = file_status_keys[selected_label]
-    selected_status = st.session_state["pdf_processing_status"].get(
-        selected_status_key, "Ready to process"
-    )
-
-    status_col, action_col, guidance_col = st.columns([1.1, 1.1, 2.2])
-    if selected_status == "Processed":
-        status_col.success("Status: Processed")
-    elif selected_status == "Failed":
-        status_col.error("Status: Failed")
-    elif selected_status == "Processing":
-        status_col.warning("Status: Processing")
-    else:
-        status_col.info("Status: Ready")
-
-    process_requested = False
-    retry_requested = False
-    action_hash = hashlib.sha256(selected_status_key.encode()).hexdigest()[:12]
-    if selected_status == "Failed":
-        retry_requested = action_col.button(
-            "Retry Failed PDF",
-            type="primary",
-            width="stretch",
-            key=f"retry_{action_hash}",
-        )
-    else:
-        process_requested = action_col.button(
-            "Process Selected Report",
-            type="primary",
-            width="stretch",
-            key=f"process_{action_hash}",
-        )
-
-    guidance_col.info(
-        "Only the selected PDF is processed. Switching back to an already-processed "
-        "PDF restores its cached results automatically."
-    )
-
-    selected_error = st.session_state["pdf_processing_errors"].get(selected_status_key)
-    if selected_status == "Failed" and selected_error:
-        st.error(f"Previous failure: {selected_error}")
-
-    pdf_bytes = selected_upload.getvalue()
-    selected_result_key = f"{selected_fingerprint}_{APP_SCHEMA_VERSION}_{extraction_engine}"
-
-    should_process = process_requested or retry_requested
-    if should_process:
-        st.session_state["pdf_processing_status"][selected_status_key] = "Processing"
-        st.session_state["pdf_processing_errors"].pop(selected_status_key, None)
-        processing_progress = st.progress(5, text=f"Preparing {selected_upload.name}...")
-        processing_progress.progress(15, text=f"Reading PDF with {extraction_engine}...")
-
-        with st.status(f"Processing {selected_upload.name}...", expanded=True) as status:
-            try:
-                processing_progress.progress(
-                    30, text="Parsing process summaries, settings, and datalogs..."
-                )
-                selected_result = process_uploaded_report(
-                    selected_upload.name,
-                    pdf_bytes,
-                    APP_SCHEMA_VERSION,
-                    extraction_engine,
-                )
-                processing_progress.progress(
-                    90, text="Finalizing calculations and report status..."
-                )
-                st.session_state["pdf_processing_status"][selected_status_key] = "Processed"
-                st.session_state["pdf_processing_errors"].pop(selected_status_key, None)
-                processing_progress.progress(100, text=f"Completed: {selected_upload.name}")
-                status.update(
-                    label=f"Completed: {selected_upload.name}",
-                    state="complete",
-                    expanded=False,
-                )
-            except Exception as error:
-                error_message = f"{type(error).__name__}: {error}"
-                st.session_state["pdf_processing_status"][selected_status_key] = "Failed"
-                st.session_state["pdf_processing_errors"][selected_status_key] = error_message
-                processing_progress.progress(100, text=f"Failed: {selected_upload.name}")
-                status.update(
-                    label=f"Failed: {selected_upload.name}",
-                    state="error",
-                    expanded=True,
-                )
-                st.error(error_message)
-                st.info("Use **Retry Failed PDF** to run this file again.")
-                gc.collect()
-                st.stop()
-            finally:
-                gc.collect()
-    elif selected_status == "Processed":
-        with st.spinner(f"Loading processed report {selected_upload.name}..."):
-            try:
-                selected_result = process_uploaded_report(
-                    selected_upload.name,
-                    pdf_bytes,
-                    APP_SCHEMA_VERSION,
-                    extraction_engine,
-                )
-            except Exception as error:
-                error_message = f"{type(error).__name__}: {error}"
-                st.session_state["pdf_processing_status"][selected_status_key] = "Failed"
-                st.session_state["pdf_processing_errors"][selected_status_key] = error_message
-                st.error(error_message)
-                st.stop()
-    else:
-        if selected_status == "Failed":
-            st.info("Click **Retry Failed PDF** to process this report again.")
-        else:
-            st.info("Select a PDF and click **Process Selected Report**.")
-        st.stop()
-
-    st.markdown("### Processed report summary")
-    batch_number_summary = (
-        selected_result["batch"].get("Batch no.") or "Batch number not found"
-    )
-    st.dataframe(
-        pd.DataFrame([{
-            "File Name": selected_result["file_name"],
-            "Batch No.": batch_number_summary,
-            "PDF Pages": selected_result["page_count"],
-            "Process Runs": len(selected_result["summaries"]),
-            "Datalog Rows": len(selected_result["datalog"]),
-            "Rejected Rows": len(selected_result["rejected_rows"]),
-            "Volume Step (mL)": selected_result["premixing_recipe_values"]["volume_step_ml"],
-            "Pressure Step (bar)": selected_result["premixing_recipe_values"]["pressure_step_bar"],
-            "Repeat Cycles": selected_result["premixing_recipe_values"]["repeat_cycles"],
-            "Status": "Processed",
-        }]),
-        width="stretch",
-        hide_index=True,
-    )
-
-    timing_table = selected_result.get(
-        "processing_timings",
-        pd.DataFrame(columns=[
-            "Processing Stage", "Elapsed Time (s)", "Elapsed Time", "Details"
-        ]),
-    )
-    if not timing_table.empty:
-        total_seconds = float(selected_result.get("total_processing_seconds", 0.0))
-        timing_col1, timing_col2, timing_col3 = st.columns(3)
-        timing_col1.metric(
-            "Total processing time",
-            f"{total_seconds / 60:.2f} min" if total_seconds >= 60
-            else f"{total_seconds:.2f} sec",
-        )
-        extraction_seconds = timing_table.loc[
-            timing_table["Processing Stage"].eq("PDF text extraction"),
-            "Elapsed Time (s)",
-        ]
-        datalog_seconds = timing_table.loc[
-            timing_table["Processing Stage"].eq("Datalog extraction"),
-            "Elapsed Time (s)",
-        ]
-        timing_col2.metric(
-            "PDF extraction",
-            f"{float(extraction_seconds.iloc[0]):.2f} sec"
-            if not extraction_seconds.empty else "N/A",
-        )
-        timing_col3.metric(
-            "Datalog extraction",
-            f"{float(datalog_seconds.iloc[0]):.2f} sec"
-            if not datalog_seconds.empty else "N/A",
-        )
-        with st.expander("Processing time by stage", expanded=True):
-            st.dataframe(timing_table, width="stretch", hide_index=True)
-            st.download_button(
-                "Download Processing Timings CSV",
-                timing_table.to_csv(index=False).encode("utf-8"),
-                f"{safe_output_name(selected_result['file_name'])}_processing_timings.csv",
-                "text/csv",
-                key=f"timing_csv_{action_hash}",
-                on_click="ignore",
-            )
-
-    recipe_values = selected_result["premixing_recipe_values"]
-    st.markdown("### Premixing values used in calculations")
-    recipe_col1, recipe_col2, recipe_col3 = st.columns(3)
-    recipe_col1.metric("Volume step size", f"{recipe_values['volume_step_ml']:g} mL")
-    recipe_col2.metric("Pressure step size", f"{recipe_values['pressure_step_bar']:g} bar")
-    recipe_col3.metric("Repeat cycle", f"{recipe_values['repeat_cycles']}")
-    st.caption(recipe_values["source"])
-    if recipe_values.get("selection_warning"):
-        st.warning(recipe_values["selection_warning"])
-        with st.expander("Available Premixing recipe profiles"):
-            st.dataframe(
-                pd.DataFrame(recipe_values.get("available_profiles", [])),
-                width="stretch",
-                hide_index=True,
-            )
-
-    page_count = selected_result["page_count"]
-    batch = selected_result["batch"]
-    overview = selected_result["overview"]
-    summaries = selected_result["summaries"]
-    settings = selected_result["settings"]
-    datalog = selected_result["datalog"]
-    diagnostics = selected_result["diagnostics"]
-    rejected_rows = selected_result["rejected_rows"]
-    process_ranges = selected_result["process_ranges"]
-    wetting_rise_table = selected_result["wetting_rise_table"]
-    mixing_pressure_table = selected_result["mixing_pressure_table"]
-    blending_pressure_table = selected_result["blending_pressure_table"]
-    premix_blocks = selected_result["premix_blocks"]
-    premix_pairs = selected_result["premix_pairs"]
-    premix_prediction = selected_result["premix_prediction"]
-    premix_summary = selected_result["premix_summary"]
-    premix_updated_blocks = selected_result["premix_updated_blocks"]
-    premix_updated_pairs = selected_result["premix_updated_pairs"]
-    premix_updated_prediction = selected_result["premix_updated_prediction"]
-    premix_updated_summary = selected_result["premix_updated_summary"]
-    selected_premixing_recipe_values = selected_result["premixing_recipe_values"]
-    selected_premixing_step_volume_ml = selected_premixing_recipe_values["volume_step_ml"]
-
-    st.markdown(f"### Selected report: {selected_result['file_name']}")
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("PDF pages", f"{page_count:,}")
-    c2.metric("Overview operations", f"{len(overview):,}")
-    c3.metric("Target process runs", f"{len(summaries):,}")
-    c4.metric("Datalog rows", f"{len(datalog):,}")
-    st.subheader("Batch Details")
-    st.dataframe(pd.DataFrame([batch]), width="stretch", hide_index=True)
-    st.subheader("Process Overview Times")
-    st.dataframe(overview, width="stretch", hide_index=True)
-    st.subheader("Process Summary")
-    st.dataframe(summaries, width="stretch", hide_index=True)
-
-    analysis_sections = [
-        "Recipe Settings",
-        "Datalog Explorer",
-        "Wetting Rise-Time Plot",
-        "Mixing Max-Pressure Plots",
-        "Blending Max-Pressure Plots",
-        "Premixing Engineering Analysis",
-        "premixing_updated",
-        "Diagnostics",
-    ]
-    active_section = st.radio(
-        "Analysis section",
-        options=analysis_sections,
-        horizontal=True,
-        key="active_analysis_section",
-        help=(
-            "The selected section is preserved when preparing or downloading files, "
-            "so the page does not return to Recipe Settings."
-        ),
-    )
-
-    if active_section == "Recipe Settings":
-        st.dataframe(settings, width="stretch", hide_index=True, height=520)
-        st.download_button(
-            "Download Recipe Settings CSV",
-            settings.to_csv(index=False).encode("utf-8"),
-            "recipe_settings.csv",
-            "text/csv",
-        )
-
-    elif active_section == "Datalog Explorer":
-        if datalog.empty:
-            st.warning("No datalog rows were extracted.")
-        else:
-            stage = st.selectbox("Stage", [x for x in STAGES if x in set(datalog["Stage"])])
-            stage_data = datalog[datalog["Stage"].eq(stage)]
-            extruders = sorted(stage_data["Extruder"].dropna().astype(int).unique())
-            extruder = st.selectbox("Extruder", extruders) if len(extruders) else None
-            view = stage_data[stage_data["Extruder"].eq(extruder)] if extruder is not None else stage_data
-            available_runs = sorted(
-                pd.to_numeric(view.get("Run Number", pd.Series(dtype="int64")), errors="coerce")
-                .dropna().astype(int).unique()
-            )
-            if len(available_runs) > 1:
-                selected_runs = st.multiselect(
-                    "Run Number", available_runs, default=available_runs,
-                    format_func=lambda v: f"Run {v}",
-                )
-                view = view[view["Run Number"].isin(selected_runs)]
-            steps = sorted(view["Step Name"].dropna().unique())
-            selected_steps = st.multiselect("Step Name", steps, default=steps)
-            view = view[view["Step Name"].isin(selected_steps)].copy()
-            stage_columns = [
-                "Stage", "Machine", "Extruder", "Run Number",
-                "Date & Time", "Step Name", "Source Page",
-            ] + DATALOG_COLUMNS[stage]
-            view = (
-                view[[c for c in stage_columns if c in view.columns]]
-                .sort_values(["Run Number", "Date & Time", "Source Page"], kind="stable")
-                .reset_index(drop=True)
-            )
-            view.insert(0, "Record No.", range(1, len(view) + 1))
-            st.dataframe(view, width="stretch", hide_index=True, height=560)
-            st.download_button(
-                "Download Filtered Datalog CSV",
-                view.to_csv(index=False).encode("utf-8"),
-                f"{stage.lower()}_extruder_{extruder}.csv",
-                "text/csv",
-            )
-
-    elif active_section == "Wetting Rise-Time Plot":
-        st.markdown("#### Wetting Vacuum Rise-Time Analysis")
-        st.caption(
-            "Elapsed time starts at the first 'Start Timeout timer' per run. "
-            "Rise time is calculated from each 'Vacuum Timers' event to the "
-            "following 'Stop vacuum timer' event."
-        )
-        limit = st.number_input("Rise time limit (Sec)", min_value=0.0, value=600.0, step=10.0)
-        if wetting_rise_table.empty:
-            st.warning("No Wetting timer-event table was generated.")
-        else:
-            available = sorted(wetting_rise_table["Extruder"].unique())
-            selected = st.multiselect("Extruders", available, default=available)
-            table_view = wetting_rise_table[wetting_rise_table["Extruder"].isin(selected)].copy()
-            available_wetting_runs = sorted(table_view["Run Number"].dropna().astype(int).unique())
-            if len(available_wetting_runs) > 1:
-                selected_wetting_runs = st.multiselect(
-                    "Wetting runs",
-                    available_wetting_runs,
-                    default=available_wetting_runs,
-                    format_func=lambda v: f"Run {v}",
-                    key="wetting_plot_runs",
-                )
-                table_view = table_view[table_view["Run Number"].isin(selected_wetting_runs)].copy()
-            else:
-                selected_wetting_runs = available_wetting_runs
-
-            st.dataframe(table_view, width="stretch", hide_index=True, height=430)
-            batch_number = batch.get("Batch no.") or "Batch"
-            interactive_figure = create_wetting_rise_time_plot(table_view, batch_number, limit)
-            apply_graph_style(interactive_figure, graph_font_family, graph_font_size)
-            st.plotly_chart(
-                interactive_figure,
-                width="stretch",
-                config={
-                    "displaylogo": False,
-                    "scrollZoom": True,
-                    "modeBarButtonsToAdd": ["drawline", "eraseshape"],
-                    "toImageButtonOptions": {
-                        "format": "png",
-                        "filename": f"{batch_number}_wetting_rise_time",
-                        "height": 700,
-                        "width": 1200,
-                        "scale": 2,
-                    },
-                },
-            )
-            st.caption(
-                "Move the cursor over any point to view Extruder, run, timestamp, Step Name, "
-                "elapsed time, rise time, paired Vacuum Timer timestamp, and source page. "
-                "Use the chart toolbar to zoom, pan, reset, or download a PNG."
-            )
-            x1, x2 = st.columns(2)
-            x1.download_button(
-                "Download Rise-Time Table CSV",
-                table_view.to_csv(index=False).encode("utf-8"),
-                f"{batch_number}_wetting_rise_time.csv",
-                "text/csv",
-            )
-            wetting_html_key = (
-                f"generated_html_wetting_{APP_SCHEMA_VERSION}_{selected_fingerprint}_"
-                f"{style_sig}_{limit:.2f}_{','.join(map(str, selected))}_"
-                f"r{','.join(map(str, selected_wetting_runs))}"
-            )
-            if x2.button("Prepare Interactive Plot HTML", key=f"prepare_{wetting_html_key}"):
-                with st.spinner("Preparing interactive Wetting HTML..."):
-                    st.session_state[wetting_html_key] = create_editable_interactive_html(
-                        interactive_figure
-                    )
-            if wetting_html_key in st.session_state:
-                x2.download_button(
-                    "Download Interactive Plot HTML",
-                    st.session_state[wetting_html_key],
-                    f"{batch_number}_wetting_rise_time_interactive.html",
-                    "text/html",
-                    key=f"download_{wetting_html_key}",
-                    on_click="ignore",
-                )
-
-    elif active_section == "Mixing Max-Pressure Plots":
-        st.markdown("#### Mixing Maximum Pressure by Extrusion Cycle")
-        original_mixing_columns = set(mixing_pressure_table.columns)
-        mixing_pressure_table = ensure_mixing_pressure_schema(
-            mixing_pressure_table, datalog, summaries
-        )
-        if (
-            original_mixing_columns
-            and "Run Number" not in original_mixing_columns
-            and not mixing_pressure_table.empty
-        ):
-            st.info(
-                "The Mixing table was automatically upgraded to separate repeated "
-                "Extruder runs."
-            )
-        st.caption(
-            "For movement to accumulator right, the maximum left-loadcell pressure is used. "
-            "For movement to accumulator left, the maximum right-loadcell pressure is used. "
-            "Each extrusion stage is shown in one graph, combining all selected runs. "
-            "Run identity remains available in hover details, while each stage displays only two pressure lines. "
-            "Cycle 0 is excluded."
-        )
-        if mixing_pressure_table.empty:
-            st.warning("No directional Mixing pressure-cycle data were generated.")
-        else:
-            mixing_extruders = sorted(mixing_pressure_table["Extruder"].unique().astype(int))
-            selected_mixing_extruder = st.selectbox(
-                "Mixing extruder", mixing_extruders, key="mixing_plot_extruder"
-            )
-            run_series = mixing_pressure_table.get(
-                "Run Number",
-                pd.Series(1, index=mixing_pressure_table.index, dtype="int64"),
-            )
-            available_runs = sorted(
-                pd.to_numeric(
-                    run_series[
-                        mixing_pressure_table["Extruder"].eq(selected_mixing_extruder)
-                    ],
-                    errors="coerce",
-                ).dropna().astype(int).unique()
-            ) or [1]
-            selected_mixing_runs = st.multiselect(
-                "Mixing runs",
-                options=available_runs,
-                default=available_runs,
-                format_func=lambda value: f"Run {value}",
-                key="mixing_plot_runs",
-                help=(
-                    "Select one or more runs. Data from the same extrusion stage "
-                    "are combined into one graph."
-                ),
-            )
-            if not selected_mixing_runs:
-                st.warning("Select at least one Mixing run to display the results.")
-            else:
-                available_orifices = [
-                    item for item in ["5 mm", "3.8 mm", "2 mm", "1.5 mm"]
-                    if item in set(
-                        mixing_pressure_table.loc[
-                            mixing_pressure_table["Extruder"].eq(selected_mixing_extruder)
-                            & mixing_pressure_table["Run Number"].isin(selected_mixing_runs),
-                            "Orifice",
-                        ]
-                    )
-                ]
-                selected_orifices = st.multiselect(
-                    "Extrusion stages", available_orifices,
-                    default=available_orifices,
-                    key="mixing_plot_orifices",
-                )
-                mixing_view = mixing_pressure_table[
-                    mixing_pressure_table["Extruder"].eq(selected_mixing_extruder)
-                    & mixing_pressure_table["Run Number"].isin(selected_mixing_runs)
-                    & mixing_pressure_table["Orifice"].isin(selected_orifices)
-                ].copy()
-                st.dataframe(
-                    mixing_view, width="stretch", hide_index=True, height=360
-                )
-
-                batch_number_for_mixing = batch.get("Batch no.") or "Batch"
-                combined_stage_figures = {}
-                orifice_styles = {
-                    "5 mm": {
-                        "right_color": "#0057B8", "left_color": "#D62728",
-                        "right_symbol": "circle", "left_symbol": "diamond",
-                        "right_dash": "solid", "left_dash": "dash",
-                    },
-                    "3.8 mm": {
-                        "right_color": "#2E8B57", "left_color": "#C2185B",
-                        "right_symbol": "square", "left_symbol": "triangle-up",
-                        "right_dash": "solid", "left_dash": "dot",
-                    },
-                    "2 mm": {
-                        "right_color": "#008B8B", "left_color": "#8B4513",
-                        "right_symbol": "cross", "left_symbol": "triangle-down",
-                        "right_dash": "dashdot", "left_dash": "longdash",
-                    },
-                    "1.5 mm": {
-                        "right_color": "#7030A0", "left_color": "#FF8C00",
-                        "right_symbol": "star", "left_symbol": "hexagon",
-                        "right_dash": "longdashdot", "left_dash": "dot",
-                    },
-                }
-
-                for orifice in selected_orifices:
-                    stage_runs = []
-                    combined_rows = []
-                    cycle_offset = 0
-
-                    for run_number in selected_mixing_runs:
-                        run_data = mixing_pressure_table[
-                            mixing_pressure_table["Extruder"].eq(selected_mixing_extruder)
-                            & mixing_pressure_table["Run Number"].eq(run_number)
-                            & mixing_pressure_table["Orifice"].eq(orifice)
-                        ].sort_values("Cycle").copy()
-                        if run_data.empty:
-                            continue
-
-                        stage_runs.append(run_number)
-                        run_data["Original Cycle"] = run_data["Cycle"].astype(int)
-                        run_data["Combined Cycle"] = (
-                            run_data["Original Cycle"] + cycle_offset
-                        )
-                        combined_rows.append(run_data)
-                        cycle_offset += int(run_data["Original Cycle"].max())
-
-                    if not combined_rows:
-                        continue
-
-                    stage_data = pd.concat(combined_rows, ignore_index=True).sort_values(
-                        ["Combined Cycle", "Run Number", "Original Cycle"],
-                        kind="stable",
-                    )
-                    stage_run_text = ", ".join(
-                        f"Run {run_number}" for run_number in stage_runs
-                    )
-                    style = orifice_styles.get(orifice, orifice_styles["5 mm"])
-                    stage_figure = go.Figure()
-
-                    series = [
-                        (
-                            "Max Pressure Left - Move Right (bar)",
-                            f"{orifice} | Loadcell Left Max | movement to accumulator right",
-                            style["right_color"], style["right_symbol"],
-                            style["right_dash"],
-                            ["Run Number", "Original Cycle", "Move Right Start",
-                             "Move Right End", "Move Right Source Pages"],
-                        ),
-                        (
-                            "Max Pressure Right - Move Left (bar)",
-                            f"{orifice} | Loadcell Right Max | movement to accumulator left",
-                            style["left_color"], style["left_symbol"],
-                            style["left_dash"],
-                            ["Run Number", "Original Cycle", "Move Left Start",
-                             "Move Left End", "Move Left Source Pages"],
-                        ),
-                    ]
-
-                    for column, name, color, symbol, dash, detail_columns in series:
-                        values = stage_data.dropna(subset=[column]).copy()
-                        if values.empty:
-                            continue
-                        custom = values[detail_columns].copy()
-                        for date_column in detail_columns[2:4]:
-                            custom[date_column] = pd.to_datetime(
-                                custom[date_column], errors="coerce"
-                            ).dt.strftime("%d-%m-%Y %H:%M:%S")
-                        stage_figure.add_trace(go.Scatter(
-                            x=values["Combined Cycle"],
-                            y=values[column],
-                            mode="lines+markers",
-                            name=name,
-                            customdata=custom.to_numpy(),
-                            line={"color": color, "width": 3, "dash": dash},
-                            marker={"color": color, "size": 9, "symbol": symbol},
-                            hovertemplate=(
-                                f"<b>{name}</b><br>"
-                                "Combined cycle: %{x}<br>"
-                                "Run: %{customdata[0]}<br>"
-                                "Original cycle: %{customdata[1]}<br>"
-                                "Maximum pressure: %{y:.2f} bar<br>"
-                                "Movement start: %{customdata[2]}<br>"
-                                "Movement end: %{customdata[3]}<br>"
-                                "Source page(s): %{customdata[4]}"
-                                "<extra></extra>"
-                            ),
-                        ))
-
-                    max_cycle = int(stage_data["Combined Cycle"].max())
-                    max_pressure = stage_data[[
-                        "Max Pressure Left - Move Right (bar)",
-                        "Max Pressure Right - Move Left (bar)",
-                    ]].max().max()
-                    y_max = (
-                        max(200, float(max_pressure) * 1.12)
-                        if pd.notna(max_pressure) else 200
-                    )
-
-                    boundary_offset = 0
-                    for run_number in stage_runs[:-1]:
-                        run_max = int(
-                            stage_data.loc[
-                                stage_data["Run Number"].eq(run_number),
-                                "Original Cycle",
-                            ].max()
-                        )
-                        boundary_offset += run_max
-                        stage_figure.add_vline(
-                            x=boundary_offset + 0.5,
-                            line_width=1,
-                            line_dash="dot",
-                            line_color="#808080",
-                        )
-
-                    stage_figure.update_layout(
-                        title={
-                            "text": (
-                                f"{batch_number_for_mixing}<br>EXTRUDER - "
-                                f"{int(selected_mixing_extruder)} | {stage_run_text} | "
-                                f"MIXING: Extrusion {orifice} cycles"
-                            ),
-                            "x": 0.5, "xanchor": "center",
-                        },
-                        xaxis_title="<b>Combined Cycles Across Selected Runs</b>",
-                        yaxis_title="<b>Maximum Pressure (bar)</b>",
-                        xaxis={
-                            "dtick": 1, "range": [0.5, max_cycle + 0.5],
-                            "showgrid": True, "gridcolor": "#C7C7C7", "gridwidth": 1,
-                        },
-                        yaxis={
-                            "range": [0, y_max],
-                            "showgrid": True, "gridcolor": "#C7C7C7", "gridwidth": 1,
-                        },
-                        hovermode="closest",
-                        legend={
-                            "orientation": "h", "x": 0.5, "xanchor": "center", "y": -0.20,
-                        },
-                        height=700,
-                        margin={"l": 70, "r": 30, "t": 110, "b": 140},
-                    )
-                    apply_graph_style(stage_figure, graph_font_family, graph_font_size)
-                    combined_stage_figures[orifice] = stage_figure
-                    st.markdown(
-                        f"##### Extruder {selected_mixing_extruder} | {orifice} | "
-                        f"{stage_run_text}"
-                    )
-                    st.plotly_chart(
-                        stage_figure,
-                        width="stretch",
-                        config={
-                            "displaylogo": False,
-                            "scrollZoom": True,
-                            "toImageButtonOptions": {
-                                "format": "png",
-                                "filename": (
-                                    f"{batch_number_for_mixing}_extruder_"
-                                    f"{selected_mixing_extruder}_runs_"
-                                    f"{'_'.join(map(str, stage_runs))}_"
-                                    f"{orifice.replace(' ', '_')}_max_pressure"
-                                ),
-                                "height": 700, "width": 1200, "scale": 2,
-                            },
-                        },
-                        key=(
-                            f"mixing_chart_{selected_mixing_extruder}_"
-                            f"{'_'.join(map(str, stage_runs))}_{orifice}"
-                        ),
-                    )
-
-                mixing_html_figure = go.Figure()
-                for orifice in selected_orifices:
-                    stage_figure = combined_stage_figures.get(orifice)
-                    if stage_figure is None:
-                        continue
-                    for trace in stage_figure.data:
-                        mixing_html_figure.add_trace(trace)
-                selected_run_text = ", ".join(
-                    f"Run {run_number}" for run_number in selected_mixing_runs
-                )
-                mixing_html_figure.update_layout(
-                    title=(
-                        f"{batch_number_for_mixing} | Extruder "
-                        f"{selected_mixing_extruder} | {selected_run_text} | "
-                        "Mixing Max Pressure"
-                    ),
-                    xaxis_title="<b>Cycles</b>",
-                    yaxis_title="<b>Maximum Pressure (bar)</b>",
-                    xaxis={"showgrid": True, "gridcolor": "#C7C7C7", "gridwidth": 1},
-                    yaxis={"showgrid": True, "gridcolor": "#C7C7C7", "gridwidth": 1},
-                    hovermode="closest", height=700,
-                )
-                apply_graph_style(mixing_html_figure, graph_font_family, graph_font_size)
-                m1, m2 = st.columns(2)
-                selected_runs_tag = "_".join(
-                    str(run_number) for run_number in selected_mixing_runs
-                )
-                m1.download_button(
-                    "Download Mixing Max-Pressure Table CSV",
-                    mixing_view.to_csv(index=False).encode("utf-8"),
-                    f"{batch_number_for_mixing}_extruder_{selected_mixing_extruder}_runs_{selected_runs_tag}_mixing_max_pressure.csv",
-                    "text/csv",
-                )
-                mixing_html_key = (
-                    f"generated_html_mixing_{APP_SCHEMA_VERSION}_{selected_fingerprint}_"
-                    f"{style_sig}_{selected_mixing_extruder}_runs_{selected_runs_tag}_"
-                    f"{'_'.join(selected_orifices)}"
-                )
-                if m2.button("Prepare Interactive Mixing HTML", key=f"prepare_{mixing_html_key}"):
-                    with st.spinner("Preparing interactive Mixing HTML..."):
-                        st.session_state[mixing_html_key] = create_editable_interactive_html(
-                            mixing_html_figure
-                        )
-                if mixing_html_key in st.session_state:
-                    m2.download_button(
-                        "Download Interactive Mixing Plot HTML",
-                        st.session_state[mixing_html_key],
-                        f"{batch_number_for_mixing}_extruder_{selected_mixing_extruder}_runs_{selected_runs_tag}_{'_'.join(item.replace(' ', '_') for item in selected_orifices)}_mixing_max_pressure.html",
-                        "text/html",
-                        key=f"download_{mixing_html_key}",
-                        on_click="ignore",
-                    )
-
-    elif active_section == "Blending Max-Pressure Plots":
-        st.markdown("#### Blending Maximum Pressure by Cycle")
-        st.caption(
-            "Pre-pH Blending contains up to 60 cycles. Post-pH Blending begins when the "
-            "cycle counter resets within the run and contains up to 100 cycles. "
-            "Movement to accumulator right uses maximum Loadcell Left pressure; movement "
-            "to accumulator left uses maximum Loadcell Right pressure."
-        )
-        if blending_pressure_table.empty:
-            st.warning("No directional Blending pressure-cycle data were generated.")
-        else:
-            blending_extruders = sorted(
-                blending_pressure_table["Extruder"].dropna().astype(int).unique()
-            )
-            selected_blending_extruder = st.selectbox(
-                "Blending extruder", blending_extruders,
-                key="blending_plot_extruder",
-            )
-            blending_runs = sorted(
-                blending_pressure_table.loc[
-                    blending_pressure_table["Extruder"].eq(selected_blending_extruder),
-                    "Run Number",
-                ].dropna().astype(int).unique()
-            ) or [1]
-            selected_blending_run = st.selectbox(
-                "Blending run",
-                blending_runs,
-                format_func=lambda value: f"Run {value}",
-                key="blending_plot_run",
-            )
-            available_phases = [
-                phase for phase in ["Pre-pH Blending", "Post-pH Blending"]
-                if phase in set(
-                    blending_pressure_table.loc[
-                        blending_pressure_table["Extruder"].eq(selected_blending_extruder)
-                        & blending_pressure_table["Run Number"].eq(selected_blending_run),
-                        "Blending Phase",
-                    ].astype(str)
-                )
-            ]
-            selected_phases = st.multiselect(
-                "Blending phases", available_phases,
-                default=available_phases,
-                key="blending_plot_phases",
-            )
-            blending_view = blending_pressure_table[
-                blending_pressure_table["Extruder"].eq(selected_blending_extruder)
-                & blending_pressure_table["Run Number"].eq(selected_blending_run)
-                & blending_pressure_table["Blending Phase"].astype(str).isin(selected_phases)
-            ].copy()
-            st.dataframe(
-                blending_view, width="stretch", hide_index=True, height=380
-            )
-
-            batch_number_for_blending = batch.get("Batch no.") or "Batch"
-            for phase in selected_phases:
-                blending_figure = create_blending_pressure_plot(
-                    blending_pressure_table,
-                    selected_blending_extruder,
-                    selected_blending_run,
-                    phase,
-                    batch_number_for_blending,
-                )
-                apply_graph_style(blending_figure, graph_font_family, graph_font_size)
-                st.plotly_chart(
-                    blending_figure,
-                    width="stretch",
-                    config={
-                        "displaylogo": False,
-                        "scrollZoom": True,
-                        "toImageButtonOptions": {
-                            "format": "png",
-                            "filename": (
-                                f"{batch_number_for_blending}_extruder_"
-                                f"{selected_blending_extruder}_run_{selected_blending_run}_"
-                                f"{phase.replace(' ', '_')}_max_pressure"
-                            ),
-                            "height": 620, "width": 1200, "scale": 2,
-                        },
-                    },
-                    key=f"blending_chart_{selected_blending_extruder}_{selected_blending_run}_{phase}",
-                )
-
-            combined_blending_figure = go.Figure()
-            blending_colors = ["#0057B8", "#D62728", "#2E8B57", "#FF8C00"]
-            blending_symbols = ["circle", "diamond", "triangle-up", "square"]
-            blending_dashes = ["solid", "dash", "dot", "dashdot"]
-            blending_style_index = 0
-            for phase in selected_phases:
-                source_figure = create_blending_pressure_plot(
-                    blending_pressure_table,
-                    selected_blending_extruder,
-                    selected_blending_run,
-                    phase,
-                    batch_number_for_blending,
-                )
-                for trace in source_figure.data:
-                    color = blending_colors[blending_style_index % len(blending_colors)]
-                    symbol = blending_symbols[blending_style_index % len(blending_symbols)]
-                    dash = blending_dashes[blending_style_index % len(blending_dashes)]
-                    trace.name = f"{phase} | {trace.name}"
-                    trace.line.color = color
-                    trace.line.dash = dash
-                    trace.line.width = 3
-                    trace.marker.color = color
-                    trace.marker.symbol = symbol
-                    trace.marker.size = 9
-                    combined_blending_figure.add_trace(trace)
-                    blending_style_index += 1
-            combined_blending_figure.update_layout(
-                title=(
-                    f"{batch_number_for_blending} | Extruder "
-                    f"{selected_blending_extruder} | Run {selected_blending_run} | "
-                    "Blending Max Pressure"
-                ),
-                xaxis_title="<b>Cycles</b>",
-                yaxis_title="<b>Maximum Pressure (bar)</b>",
-                xaxis={"showgrid": True, "gridcolor": "#C7C7C7", "gridwidth": 1},
-                yaxis={"showgrid": True, "gridcolor": "#C7C7C7", "gridwidth": 1},
-                hovermode="closest", height=700,
-            )
-            apply_graph_style(combined_blending_figure, graph_font_family, graph_font_size)
-            b1, b2 = st.columns(2)
-            b1.download_button(
-                "Download Blending Max-Pressure Table CSV",
-                blending_view.to_csv(index=False).encode("utf-8"),
-                f"{batch_number_for_blending}_extruder_{selected_blending_extruder}_run_{selected_blending_run}_blending_max_pressure.csv",
-                "text/csv",
-            )
-            blending_html_key = (
-                f"generated_html_blending_{APP_SCHEMA_VERSION}_{selected_fingerprint}_"
-                f"{style_sig}_{selected_blending_extruder}_r{selected_blending_run}_"
-                f"{'_'.join(selected_phases)}"
-            )
-            if b2.button("Prepare Interactive Blending HTML", key=f"prepare_{blending_html_key}"):
-                with st.spinner("Preparing interactive Blending HTML..."):
-                    st.session_state[blending_html_key] = create_editable_interactive_html(
-                        combined_blending_figure
-                    )
-            if blending_html_key in st.session_state:
-                b2.download_button(
-                    "Download Interactive Blending Plot HTML",
-                    st.session_state[blending_html_key],
-                    f"{batch_number_for_blending}_extruder_{selected_blending_extruder}_run_{selected_blending_run}_blending_max_pressure.html",
-                    "text/html",
-                    key=f"download_{blending_html_key}",
-                    on_click="ignore",
-                )
-
-    elif active_section == "Premixing Engineering Analysis":
-        pressure_step_val = selected_premixing_recipe_values["pressure_step_bar"]
-        st.markdown("#### Premixing Predicted Volume-Step Analysis (Present Logic)")
-        st.caption(
-            f"Cylinder diameter = {PREMIXING_CYLINDER_DIAMETER_MM:g} mm for all extruders. "
-            "Direction is inferred from servo-speed signs within each run. Opposite movement "
-            "blocks are paired using same-cycle preference. Select Actual Max Pressure or the "
-            f"inferred {pressure_step_val:g}-bar Pressure Step."
-        )
-        if premix_summary.empty:
-            st.warning("No Premixing bidirectional volume-step analysis was generated.")
-        else:
-            premix_extruders = sorted(premix_summary["Extruder"].unique().astype(int))
-            selected_premix_extruder = st.selectbox(
-                "Premixing extruder", premix_extruders,
-                key="premixing_analysis_extruder",
-            )
-            premix_runs = sorted(
-                premix_summary.loc[
-                    premix_summary["Extruder"].eq(selected_premix_extruder),
-                    "Run Number",
-                ].dropna().astype(int).unique()
-            ) or [1]
-            selected_premix_run = st.selectbox(
-                "Premixing run",
-                premix_runs,
-                format_func=lambda value: f"Run {value}",
-                key="premixing_analysis_run",
-            )
-            summary_view = premix_summary[
-                premix_summary["Extruder"].eq(selected_premix_extruder)
-                & premix_summary["Run Number"].eq(selected_premix_run)
-            ].copy()
-            selected_premix_pressure_mode = st.radio(
-                "Pressure to plot",
-                options=["Actual Max Pressure", "Pressure Step"],
-                horizontal=True,
-                key="premixing_pressure_plot_mode",
-                help=(
-                    "Actual Max Pressure plots left and right loadcell maxima. "
-                    f"Pressure Step plots the inferred {pressure_step_val:g}-bar recipe steps."
-                ),
-            )
-            batch_number_for_premix = batch.get("Batch no.") or "Batch"
-            premix_figure = create_premixing_volume_step_plot(
-                premix_summary,
-                selected_premix_extruder,
-                selected_premix_run,
-                batch_number_for_premix,
-                selected_premix_pressure_mode,
-                selected_premixing_step_volume_ml,
-                pressure_step_val,
-                title_suffix="PRE-MIXING",
-            )
-            apply_graph_style(premix_figure, graph_font_family, graph_font_size)
-            st.plotly_chart(
-                premix_figure,
-                width="stretch",
-                config={
-                    "displaylogo": False,
-                    "scrollZoom": True,
-                    "toImageButtonOptions": {
-                        "format": "png",
-                        "filename": (
-                            f"{batch_number_for_premix}_extruder_"
-                            f"{selected_premix_extruder}_run_{selected_premix_run}_premixing_volume_step"
-                        ),
-                        "height": 700, "width": 1200, "scale": 2,
-                    },
-                },
-                key=f"premix_chart_{selected_premix_extruder}_{selected_premix_run}",
-            )
-            st.dataframe(summary_view, width="stretch", hide_index=True, height=360)
-
-            with st.expander("Directional movement blocks"):
-                st.dataframe(
-                    premix_blocks[
-                        premix_blocks["Extruder"].eq(selected_premix_extruder)
-                        & premix_blocks["Run Number"].eq(selected_premix_run)
-                    ],
-                    width="stretch", hide_index=True, height=420,
-                )
-            with st.expander("Improved bidirectional pairing"):
-                st.dataframe(
-                    premix_pairs[
-                        premix_pairs["Extruder"].eq(selected_premix_extruder)
-                        & premix_pairs["Run Number"].eq(selected_premix_run)
-                    ],
-                    width="stretch", hide_index=True, height=420,
-                )
-            with st.expander("Reverse-predicted volume and pressure sequence"):
-                st.dataframe(
-                    premix_prediction[
-                        premix_prediction["Extruder"].eq(selected_premix_extruder)
-                        & premix_prediction["Run Number"].eq(selected_premix_run)
-                    ],
-                    width="stretch", hide_index=True, height=450,
-                )
-
-            p1, p2 = st.columns(2)
-            p1.download_button(
-                "Download Premixing Volume-Step Summary CSV",
-                summary_view.to_csv(index=False).encode("utf-8"),
-                f"{batch_number_for_premix}_extruder_{selected_premix_extruder}_run_{selected_premix_run}_premixing_summary.csv",
-                "text/csv",
-            )
-            premix_html_key = (
-                f"generated_html_premix_{APP_SCHEMA_VERSION}_{selected_fingerprint}_"
-                f"{style_sig}_{selected_premix_extruder}_r{selected_premix_run}_"
-                f"{selected_premix_pressure_mode}_{selected_premixing_step_volume_ml}"
-            )
-            if p2.button("Prepare Interactive Premixing HTML", key=f"prepare_{premix_html_key}"):
-                with st.spinner("Preparing interactive Premixing HTML..."):
-                    st.session_state[premix_html_key] = create_editable_interactive_html(
-                        premix_figure
-                    )
-            if premix_html_key in st.session_state:
-                p2.download_button(
-                    "Download Interactive Premixing Plot HTML",
-                    st.session_state[premix_html_key],
-                    f"{batch_number_for_premix}_extruder_{selected_premix_extruder}_run_{selected_premix_run}_premixing_plot.html",
-                    "text/html",
-                    key=f"download_{premix_html_key}",
-                    on_click="ignore",
-                )
-
-    elif active_section == "premixing_updated":
-        st.markdown("#### premixing_updated (PLC Flowchart State-Machine Logic)")
-        st.caption(
-            f"Cylinder diameter = {PREMIXING_CYLINDER_DIAMETER_MM:g} mm. "
-            "Isolates explicit Step 30 (Premix to accumulator Right, L-to-R) and Step 60 "
-            "(Premix to accumulator Left, R-to-L) strokes, excludes start-positioning and "
-            "void-reduction rows, drops < 0.5 mL micro-jitter blocks, enforces L-to-R -> R-to-L "
-            "pairing, and reconstructs Volume Step and Pressure Step via the exact 3-path PLC "
-            "state machine (Repeat | Pressure += dP & Cycle=0 | Position += dV & Cycle=0)."
-        )
-        if premix_updated_summary.empty:
-            st.warning("No updated Premixing volume-step analysis was generated.")
-        else:
-            upd_extruders = sorted(premix_updated_summary["Extruder"].unique().astype(int))
-            selected_upd_extruder = st.selectbox(
-                "Premixing extruder (updated)", upd_extruders,
-                key="premixing_updated_extruder",
-            )
-            upd_runs = sorted(
-                premix_updated_summary.loc[
-                    premix_updated_summary["Extruder"].eq(selected_upd_extruder),
-                    "Run Number",
-                ].dropna().astype(int).unique()
-            ) or [1]
-            selected_upd_run = st.selectbox(
-                "Premixing run (updated)",
-                upd_runs,
-                format_func=lambda value: f"Run {value}",
-                key="premixing_updated_run",
-            )
-
-            run_profiles_map = selected_premixing_recipe_values.get("profiles_by_run", {})
-            active_run_profile = run_profiles_map.get(
-                (int(selected_upd_extruder), int(selected_upd_run))
-            )
-            run_vol_step_ml = (
-                active_run_profile["volume_step_ml"]
-                if active_run_profile
-                else selected_premixing_step_volume_ml
-            )
-            run_press_step_bar = (
-                active_run_profile["pressure_step_bar"]
-                if active_run_profile
-                else selected_premixing_recipe_values["pressure_step_bar"]
-            )
-            run_repeat_cycles = (
-                active_run_profile["repeat_cycles"]
-                if active_run_profile
-                else selected_premixing_recipe_values["repeat_cycles"]
-            )
-
-            u_col1, u_col2, u_col3 = st.columns(3)
-            u_col1.metric("Run Volume Step", f"{run_vol_step_ml:g} mL")
-            u_col2.metric("Run Pressure Step", f"{run_press_step_bar:g} bar")
-            u_col3.metric("Run Repeat Cycles", f"{run_repeat_cycles}")
-
-            upd_summary_view = premix_updated_summary[
-                premix_updated_summary["Extruder"].eq(selected_upd_extruder)
-                & premix_updated_summary["Run Number"].eq(selected_upd_run)
-            ].copy()
-            selected_upd_pressure_mode = st.radio(
-                "Pressure to plot (updated)",
-                options=["Actual Max Pressure", "Pressure Step"],
-                horizontal=True,
-                key="premixing_updated_pressure_plot_mode",
-                help=(
-                    "Actual Max Pressure plots left and right loadcell maxima. "
-                    "Pressure Step plots the PLC state-machine pressure setpoint."
-                ),
-            )
-            batch_number_for_upd = batch.get("Batch no.") or "Batch"
-            upd_figure = create_premixing_volume_step_plot(
-                premix_updated_summary,
-                selected_upd_extruder,
-                selected_upd_run,
-                batch_number_for_upd,
-                selected_upd_pressure_mode,
-                run_vol_step_ml,
-                run_press_step_bar,
-                title_suffix="PRE-MIXING (UPDATED)",
-            )
-            apply_graph_style(upd_figure, graph_font_family, graph_font_size)
-            st.plotly_chart(
-                upd_figure,
-                width="stretch",
-                config={
-                    "displaylogo": False,
-                    "scrollZoom": True,
-                    "toImageButtonOptions": {
-                        "format": "png",
-                        "filename": (
-                            f"{batch_number_for_upd}_extruder_"
-                            f"{selected_upd_extruder}_run_{selected_upd_run}_premixing_updated"
-                        ),
-                        "height": 700, "width": 1200, "scale": 2,
-                    },
-                },
-                key=f"premix_updated_chart_{selected_upd_extruder}_{selected_upd_run}",
-            )
-            st.dataframe(upd_summary_view, width="stretch", hide_index=True, height=360)
-
-            with st.expander("Directional movement blocks (updated)"):
-                st.dataframe(
-                    premix_updated_blocks[
-                        premix_updated_blocks["Extruder"].eq(selected_upd_extruder)
-                        & premix_updated_blocks["Run Number"].eq(selected_upd_run)
-                    ],
-                    width="stretch", hide_index=True, height=420,
-                )
-            with st.expander("Bidirectional L-to-R -> R-to-L pairing (updated)"):
-                st.dataframe(
-                    premix_updated_pairs[
-                        premix_updated_pairs["Extruder"].eq(selected_upd_extruder)
-                        & premix_updated_pairs["Run Number"].eq(selected_upd_run)
-                    ],
-                    width="stretch", hide_index=True, height=420,
-                )
-            with st.expander("PLC state-machine volume & pressure sequence (updated)"):
-                st.dataframe(
-                    premix_updated_prediction[
-                        premix_updated_prediction["Extruder"].eq(selected_upd_extruder)
-                        & premix_updated_prediction["Run Number"].eq(selected_upd_run)
-                    ],
-                    width="stretch", hide_index=True, height=450,
-                )
-
-            u1, u2 = st.columns(2)
-            u1.download_button(
-                "Download premixing_updated Summary CSV",
-                upd_summary_view.to_csv(index=False).encode("utf-8"),
-                f"{batch_number_for_upd}_extruder_{selected_upd_extruder}_run_{selected_upd_run}_premixing_updated_summary.csv",
-                "text/csv",
-                key=f"csv_premix_upd_{selected_fingerprint}_{selected_upd_extruder}_{selected_upd_run}",
-            )
-            upd_html_key = (
-                f"generated_html_premix_upd_{APP_SCHEMA_VERSION}_{selected_fingerprint}_"
-                f"{style_sig}_{selected_upd_extruder}_r{selected_upd_run}_"
-                f"{selected_upd_pressure_mode}_{run_vol_step_ml}"
-            )
-            if u2.button("Prepare Interactive premixing_updated HTML", key=f"prepare_{upd_html_key}"):
-                with st.spinner("Preparing interactive premixing_updated HTML..."):
-                    st.session_state[upd_html_key] = create_editable_interactive_html(
-                        upd_figure
-                    )
-            if upd_html_key in st.session_state:
-                u2.download_button(
-                    "Download Interactive premixing_updated Plot HTML",
-                    st.session_state[upd_html_key],
-                    f"{batch_number_for_upd}_extruder_{selected_upd_extruder}_run_{selected_upd_run}_premixing_updated_plot.html",
-                    "text/html",
-                    key=f"download_{upd_html_key}",
-                    on_click="ignore",
-                )
-
-    elif active_section == "Diagnostics":
-        st.markdown("#### Assigned process page ranges")
-        st.dataframe(process_ranges, width="stretch", hide_index=True)
-        st.markdown("#### Page-level diagnostics")
-        st.dataframe(diagnostics, width="stretch", hide_index=True, height=400)
-        st.markdown("#### Rejected rows")
-        if rejected_rows.empty:
-            st.success("No timestamp rows were rejected.")
-        else:
-            st.dataframe(rejected_rows, width="stretch", hide_index=True, height=400)
-
-    batch_number = batch.get("Batch no.") or Path(selected_result["file_name"]).stem
-    safe_batch_number = safe_output_name(batch_number)
-
-    st.markdown("### Export files")
-    export_col1, export_col2 = st.columns(2)
-
-    selected_excel_key = f"generated_excel_{selected_result_key}"
-    if export_col1.button(
-        "Prepare Selected Batch Excel",
-        key=f"prepare_{selected_excel_key}",
-        width="stretch",
-    ):
-        with st.spinner("Preparing selected batch Excel workbook..."):
-            st.session_state[selected_excel_key] = result_to_excel(selected_result)
-    if selected_excel_key in st.session_state:
-        export_col1.download_button(
-            "⬇️ Download Selected Batch Excel",
-            st.session_state[selected_excel_key],
-            f"{safe_batch_number}_complete_process_extraction.xlsx",
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            key=f"download_{selected_excel_key}",
-            type="primary",
-            width="stretch",
-        )
-
-    export_col2.info(
-        "To process the next PDF, select another file in the inventory and click "
-        "**Process Selected Report**. This avoids CPU throttling."
-    )
-
-
-if __name__ == "__main__":
-    main()
+        premix_updated_pairs = premix_updated
