@@ -1311,19 +1311,6 @@ def attach_premixing_plc_step_flags(paired_attempts, prepared_data):
             )
 
     return result
-premix_updated_pairs = pair_premixing_bidirectional_attempts_updated(premix_updated_blocks)
-    premix_updated_pairs = attach_premixing_plc_step_flags(
-        premix_updated_pairs, premix_updated_prepared
-    )
-    premix_updated_prediction = reverse_predict_premixing_volume_step_updated(
-        premix_updated_pairs,
-        premixing_recipe_values["volume_step_ml"],
-        premixing_recipe_values["pressure_step_bar"],
-        premixing_recipe_values["repeat_cycles"],
-        profiles_by_run=premixing_recipe_values.get("profiles_by_run"),
-        initial_pressure_bar=premixing_recipe_values.get("initial_pressure_bar"),
-        max_pressure_bar=premixing_recipe_values.get("max_pressure_bar"),
-    )
 
 def reverse_predict_premixing_volume_step_updated(
     paired_attempts,
@@ -3820,12 +3807,25 @@ def process_uploaded_report(file_name, pdf_bytes, schema_version, extraction_eng
     stage_start = time.perf_counter()
     premix_prepared = prepare_premixing_engineering_data(premixing_data)
     premix_blocks = summarize_premixing_directional_blocks(premix_prepared)
-    premix_pairs = pair_premixing_bidirectional_attempts(premix_blocks)
-    premix_prediction = reverse_predict_premixing_volume_step(
-        premix_pairs,
+    #premix_pairs = pair_premixing_bidirectional_attempts(premix_blocks)
+    #premix_prediction = reverse_predict_premixing_volume_step(
+    #    premix_pairs,
+    #    premixing_recipe_values["volume_step_ml"],
+    #    premixing_recipe_values["pressure_step_bar"],
+    #    premixing_recipe_values["repeat_cycles"],
+   # )
+   # premix_updated_pairs = pair_premixing_bidirectional_attempts_updated(premix_updated_blocks)
+   # premix_updated_pairs = attach_premixing_plc_step_flags(
+   #     premix_updated_pairs, premix_updated_prepared
+    #)
+    premix_updated_prediction = reverse_predict_premixing_volume_step_updated(
+        premix_updated_pairs,
         premixing_recipe_values["volume_step_ml"],
         premixing_recipe_values["pressure_step_bar"],
         premixing_recipe_values["repeat_cycles"],
+        profiles_by_run=premixing_recipe_values.get("profiles_by_run"),
+        initial_pressure_bar=premixing_recipe_values.get("initial_pressure_bar"),
+        max_pressure_bar=premixing_recipe_values.get("max_pressure_bar"),
     )
     if not premix_pairs.empty and not premix_prediction.empty:
         volume_step_map = premix_prediction[[
