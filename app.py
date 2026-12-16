@@ -24,7 +24,7 @@ MAX_UPLOAD_FILES = 20
 CACHE_TTL_SECONDS = 1800
 CACHE_MAX_REPORTS = 20
 EXCEL_WIDTH_SAMPLE_ROWS = 500
-APP_SCHEMA_VERSION = "2026.12.15-premixing-sds-appendix-e-v54"
+APP_SCHEMA_VERSION = "2026.12.15-premixing-appendix-e-v56"
 DATE = r"\d{2}/\d{2}/\d{4}"
 TIME = r"\d{2}:\d{2}:\d{2}"
 DATALOG_COLUMNS = {
@@ -66,7 +66,6 @@ PREMIXING_CYLINDER_DIAMETER_MM = 80.1
 PREMIXING_CYLINDER_AREA_MM2 = np.pi * PREMIXING_CYLINDER_DIAMETER_MM ** 2 / 4
 PREMIXING_VOLUME_PER_MM_ML = PREMIXING_CYLINDER_AREA_MM2 / 1000
 PREMIXING_SPEED_DIRECTION_TOLERANCE = 0.005
-PREMIXING_MIN_BLOCK_VOLUME_ML = 0.5
 PREMIXING_COMPARE_TIME_TOL_SEC = 15.0
 
 
@@ -511,7 +510,7 @@ def parse_datalogs(pages, summaries):
 
 
 # =============================================================================
-# SHARED PREMIXING RECIPE, BLOCK & PAIRING HELPERS
+# SHARED PREMIXING RECIPE & BASE HELPERS
 # =============================================================================
 
 def premixing_movement_direction(left_speed, right_speed):
@@ -660,23 +659,6 @@ def premixing_recipe_pressure_step(actual_pressure, pressure_step_bar, initial_p
     return float(min(base + step_index * step, cap))
 
 
-def _assign_directional_block_ids(data):
-    all_ids = []
-    for _, group in data.groupby(["Extruder", "Run Number"], sort=False):
-        block_id, prior_dir, active = 0, "", False
-        for d in group["Direction"]:
-            if d:
-                if not active or d != prior_dir:
-                    block_id += 1
-                all_ids.append(block_id)
-                active, prior_dir = True, d
-            else:
-                all_ids.append(pd.NA)
-                active, prior_dir = False, ""
-    data["Directional Block ID"] = pd.array(all_ids, dtype="Int64")
-    return data
-
-
 def _prepare_premixing_base(premixing_data):
     data = premixing_data.copy()
     if "Run Number" not in data.columns:
@@ -695,7 +677,31 @@ def _prepare_premixing_base(premixing_data):
     return data
 
 
-def _summarize_directional_blocks_core(prepared_data, min_block_volume_ml=0.0):
+def _assign_directional_block_ids(data, split_on_cycle_change=False):
+    all_ids = []
+    for _, group in data.groupby(["Extruder", "Run Number"], sort=False):
+        block_id, prior_dir, prior_cycle, active = 0, "", None, False
+        for d, cyc in zip(group["Direction"], group["Current Cycle"]):
+            cyc_val = int(cyc) if pd.notna(cyc) else None
+            if d:
+                cycle_changed = (
+                    split_on_cycle_change
+                    and cyc_val is not None
+                    and prior_cycle is not None
+                    and cyc_val != prior_cycle
+                )
+                if not active or d != prior_dir or cycle_changed:
+                    block_id += 1
+                all_ids.append(block_id)
+                active, prior_dir, prior_cycle = True, d, cyc_val
+            else:
+                all_ids.append(pd.NA)
+                active, prior_dir, prior_cycle = False, "", None
+    data["Directional Block ID"] = pd.array(all_ids, dtype="Int64")
+    return data
+
+
+def _summarize_directional_blocks_core(prepared_data):
     columns = [
         "Extruder", "Run Number", "Directional Block ID", "Logged Cycle", "Direction",
         "Start Date & Time", "End Date & Time", "Duration (s)",
@@ -714,8 +720,7 @@ def _summarize_directional_blocks_core(prepared_data, min_block_volume_ml=0.0):
     output = []
     for (extruder, run_number), run_data in prepared_data.groupby(["Extruder", "Run Number"], sort=True):
         moving = run_data.dropna(subset=["Directional Block ID"])
-        clean_id = 0
-        for raw_block_id, group in moving.groupby("Directional Block ID", sort=True):
+        for block_id, group in moving.groupby("Directional Block ID", sort=True):
             group = group.sort_values(["Source Page", "Source Line"], kind="stable")
             direction = group["Direction"].iloc[0]
             first_index = group.index[0]
@@ -737,22 +742,13 @@ def _summarize_directional_blocks_core(prepared_data, min_block_volume_ml=0.0):
                 max_push = group["Loadcell Right (bar)"].max(skipna=True)
                 max_recv = group["Loadcell Left (bar)"].max(skipna=True)
 
-            if min_block_volume_ml > 0:
-                max_vol = _nan_safe_max(pushed, received)
-                if pd.notna(max_vol) and max_vol < min_block_volume_ml:
-                    continue
-                clean_id += 1
-                out_block_id = clean_id
-            else:
-                out_block_id = int(raw_block_id)
-
             duration = (end["Date & Time"] - start["Date & Time"]).total_seconds()
             cycles = group["Current Cycle"].dropna()
             logged_cycle = int(cycles.mode().iloc[0]) if not cycles.empty else pd.NA
             vol_diff = abs(pushed - received) if pd.notna(pushed) and pd.notna(received) else np.nan
             output.append({
                 "Extruder": int(extruder), "Run Number": int(run_number),
-                "Directional Block ID": out_block_id, "Logged Cycle": logged_cycle,
+                "Directional Block ID": int(block_id), "Logged Cycle": logged_cycle,
                 "Direction": direction, "Start Date & Time": start["Date & Time"],
                 "End Date & Time": end["Date & Time"], "Duration (s)": duration,
                 "Start Source Page": int(group["Source Page"].iloc[0]),
@@ -773,12 +769,32 @@ def _summarize_directional_blocks_core(prepared_data, min_block_volume_ml=0.0):
     return pd.DataFrame(output, columns=columns)
 
 
-def _pair_bidirectional_attempts_core(directional, enforce_ltr_first=False):
+# =============================================================================
+# PRESENT PREMIXING PIPELINE ("Premixing Engineering Analysis" TAB)
+# =============================================================================
+
+def prepare_premixing_engineering_data(premixing_data):
+    if premixing_data.empty:
+        return pd.DataFrame()
+    data = _prepare_premixing_base(premixing_data)
+    data["Direction"] = [
+        premixing_movement_direction(l, r)
+        for l, r in zip(data["Servo Speed Left (mm/s)"], data["Servo Speed Right (mm/s)"])
+    ]
+    context = data["Step Name"].fillna("").astype(str).str.casefold().str.contains(r"premix|accumulator|void reduction", regex=True)
+    data.loc[~context, "Direction"] = ""
+    return _assign_directional_block_ids(data, split_on_cycle_change=False)
+
+
+def summarize_premixing_directional_blocks(prepared_data):
+    return _summarize_directional_blocks_core(prepared_data)
+
+
+def pair_premixing_bidirectional_attempts(directional):
     columns = [
         "Extruder", "Run Number", "Bidirectional Attempt ID", "Pairing Status",
         "Start Date & Time", "End Date & Time",
         "First Direction", "Second Direction", "First Block ID", "Second Block ID",
-        "First Start Source Page", "First Start Source Line",
         "Logged Cycle First", "Logged Cycle Second", "Actual Logged Cycle",
         "L-to-R Pushed Volume (mL)", "R-to-L Pushed Volume (mL)",
         "Representative Achieved Volume (mL)",
@@ -791,18 +807,12 @@ def _pair_bidirectional_attempts_core(directional, enforce_ltr_first=False):
 
     output = []
     for (extruder, run_number), group in directional.groupby(["Extruder", "Run Number"], sort=True):
-        sort_cols = ["Start Source Page", "Start Source Line", "Start Date & Time"] if enforce_ltr_first else ["Start Date & Time"]
-        data = group.sort_values(sort_cols, kind="stable").reset_index(drop=True)
-        require_ltr = enforce_ltr_first and (data["Direction"] == "L-to-R").any()
+        data = group.sort_values("Start Date & Time", kind="stable").reset_index(drop=True)
         used, attempt_id = set(), 0
-
         for i in range(len(data)):
             if i in used:
                 continue
             first = data.iloc[i]
-            if require_ltr and first["Direction"] != "L-to-R":
-                continue
-
             candidates = []
             for j in range(i + 1, min(i + 4, len(data))):
                 if j in used or data.iloc[j]["Direction"] == first["Direction"]:
@@ -815,7 +825,6 @@ def _pair_bidirectional_attempts_core(directional, enforce_ltr_first=False):
                 candidates.append((0 if same_cycle else 1, j, second))
             if not candidates:
                 continue
-
             _, j, second = sorted(candidates, key=lambda item: (item[0], item[1]))[0]
             used.update({i, j})
             attempt_id += 1
@@ -837,8 +846,6 @@ def _pair_bidirectional_attempts_core(directional, enforce_ltr_first=False):
                 "End Date & Time": max(first["End Date & Time"], second["End Date & Time"]),
                 "First Direction": first["Direction"], "Second Direction": second["Direction"],
                 "First Block ID": int(first["Directional Block ID"]), "Second Block ID": int(second["Directional Block ID"]),
-                "First Start Source Page": int(first["Start Source Page"]),
-                "First Start Source Line": int(first["Start Source Line"]),
                 "Logged Cycle First": first["Logged Cycle"], "Logged Cycle Second": second["Logged Cycle"],
                 "Actual Logged Cycle": actual_cycle,
                 "L-to-R Pushed Volume (mL)": ltr["Pushed Volume (mL)"],
@@ -851,31 +858,6 @@ def _pair_bidirectional_attempts_core(directional, enforce_ltr_first=False):
                 "R-to-L Average Speed (mL/min)": rtl["Average Actual Speed (mL/min)"],
             })
     return pd.DataFrame(output, columns=columns)
-
-
-# =============================================================================
-# PRESENT PREMIXING PIPELINE ("Premixing Engineering Analysis" TAB)
-# =============================================================================
-
-def prepare_premixing_engineering_data(premixing_data):
-    if premixing_data.empty:
-        return pd.DataFrame()
-    data = _prepare_premixing_base(premixing_data)
-    data["Direction"] = [
-        premixing_movement_direction(l, r)
-        for l, r in zip(data["Servo Speed Left (mm/s)"], data["Servo Speed Right (mm/s)"])
-    ]
-    context = data["Step Name"].fillna("").astype(str).str.casefold().str.contains(r"premix|accumulator|void reduction", regex=True)
-    data.loc[~context, "Direction"] = ""
-    return _assign_directional_block_ids(data)
-
-
-def summarize_premixing_directional_blocks(prepared_data):
-    return _summarize_directional_blocks_core(prepared_data, min_block_volume_ml=0.0)
-
-
-def pair_premixing_bidirectional_attempts(directional):
-    return _pair_bidirectional_attempts_core(directional, enforce_ltr_first=False)
 
 
 def reverse_predict_premixing_volume_step(
@@ -958,7 +940,7 @@ def reverse_predict_premixing_volume_step(
 
 
 # =============================================================================
-# UPDATED PREMIXING PIPELINE (APPENDIX E 028500-SDS-06 PLC STATE MACHINE)
+# UPDATED PREMIXING PIPELINE (APPENDIX E 028500-SDS-06 COORDINATE-FREE 2xV)
 # =============================================================================
 
 def prepare_premixing_engineering_data_updated(premixing_data):
@@ -966,7 +948,10 @@ def prepare_premixing_engineering_data_updated(premixing_data):
     if premixing_data.empty:
         return pd.DataFrame()
     data = _prepare_premixing_base(premixing_data)
-    norm_step = data["Step Name"].fillna("").astype(str).str.replace(r"\s+", " ", regex=True).str.strip().str.casefold()
+    norm_step = (
+        data["Step Name"].fillna("").astype(str)
+        .str.replace(r"\s+", " ", regex=True).str.strip().str.casefold()
+    )
     excluded = norm_step.str.contains(
         r"move\s+to\s+start|start\s+premix|calculate\s+positions|stop\s+accumulators|"
         r"void\s+reduction|check\s+if|check\s+recipe|set\s+message|operator:|"
@@ -990,19 +975,97 @@ def prepare_premixing_engineering_data_updated(premixing_data):
 
     directions[excluded.to_numpy()] = ""
     data["Direction"] = directions
-    return _assign_directional_block_ids(data)
+    return _assign_directional_block_ids(data, split_on_cycle_change=False)
 
 
 def summarize_premixing_directional_blocks_updated(prepared_data):
-    return _summarize_directional_blocks_core(prepared_data, min_block_volume_ml=PREMIXING_MIN_BLOCK_VOLUME_ML)
+    return _summarize_directional_blocks_core(prepared_data)
 
 
 def pair_premixing_bidirectional_attempts_updated(directional):
-    return _pair_bidirectional_attempts_core(directional, enforce_ltr_first=True)
+    """Pair each Step 35 (L-to-R) with its matching Step 65 (R-to-L) without emitting fake single-stroke attempts."""
+    columns = [
+        "Extruder", "Run Number", "Bidirectional Attempt ID", "Pairing Status",
+        "Start Date & Time", "End Date & Time",
+        "First Direction", "Second Direction", "First Block ID", "Second Block ID",
+        "First Start Source Page", "First Start Source Line",
+        "Logged Cycle First", "Logged Cycle Second", "Actual Logged Cycle",
+        "L-to-R Pushed Volume (mL)", "R-to-L Pushed Volume (mL)",
+        "Representative Achieved Volume (mL)",
+        "L-to-R Maximum Push Pressure (bar)", "R-to-L Maximum Push Pressure (bar)",
+        "Maximum Actual Pressure (bar)",
+        "L-to-R Average Speed (mL/min)", "R-to-L Average Speed (mL/min)",
+    ]
+    if directional.empty:
+        return pd.DataFrame(columns=columns)
+
+    output = []
+    for (extruder, run_number), group in directional.groupby(["Extruder", "Run Number"], sort=True):
+        data = group.sort_values(
+            ["Start Source Page", "Start Source Line", "Start Date & Time"], kind="stable"
+        ).reset_index(drop=True)
+        require_ltr = (data["Direction"] == "L-to-R").any()
+        used, attempt_id = set(), 0
+
+        for i in range(len(data)):
+            if i in used:
+                continue
+            first = data.iloc[i]
+            if require_ltr and first["Direction"] != "L-to-R":
+                continue
+
+            candidates = []
+            for j in range(i + 1, min(i + 4, len(data))):
+                if j in used or data.iloc[j]["Direction"] == first["Direction"]:
+                    continue
+                second = data.iloc[j]
+                same_cycle = (
+                    pd.notna(first["Logged Cycle"]) and pd.notna(second["Logged Cycle"])
+                    and int(first["Logged Cycle"]) == int(second["Logged Cycle"])
+                )
+                candidates.append((0 if same_cycle else 1, j, second))
+            if not candidates:
+                continue
+
+            _, j, second = sorted(candidates, key=lambda item: (item[0], item[1]))[0]
+            used.update({i, j})
+            attempt_id += 1
+            blocks = {first["Direction"]: first, second["Direction"]: second}
+            ltr, rtl = blocks["L-to-R"], blocks["R-to-L"]
+            same_cycle = (
+                pd.notna(first["Logged Cycle"]) and pd.notna(second["Logged Cycle"])
+                and int(first["Logged Cycle"]) == int(second["Logged Cycle"])
+            )
+            actual_cycle = (
+                int(first["Logged Cycle"]) if pd.notna(first["Logged Cycle"])
+                else int(second["Logged Cycle"]) if pd.notna(second["Logged Cycle"]) else pd.NA
+            )
+            output.append({
+                "Extruder": int(extruder), "Run Number": int(run_number),
+                "Bidirectional Attempt ID": attempt_id,
+                "Pairing Status": "Same logged cycle" if same_cycle else "Nearest opposite block - review",
+                "Start Date & Time": min(first["Start Date & Time"], second["Start Date & Time"]),
+                "End Date & Time": max(first["End Date & Time"], second["End Date & Time"]),
+                "First Direction": first["Direction"], "Second Direction": second["Direction"],
+                "First Block ID": int(first["Directional Block ID"]), "Second Block ID": int(second["Directional Block ID"]),
+                "First Start Source Page": int(first["Start Source Page"]),
+                "First Start Source Line": int(first["Start Source Line"]),
+                "Logged Cycle First": first["Logged Cycle"], "Logged Cycle Second": second["Logged Cycle"],
+                "Actual Logged Cycle": actual_cycle,
+                "L-to-R Pushed Volume (mL)": ltr["Pushed Volume (mL)"],
+                "R-to-L Pushed Volume (mL)": rtl["Pushed Volume (mL)"],
+                "Representative Achieved Volume (mL)": _nan_safe_min(ltr["Pushed Volume (mL)"], rtl["Pushed Volume (mL)"]),
+                "L-to-R Maximum Push Pressure (bar)": ltr["Maximum Push Pressure (bar)"],
+                "R-to-L Maximum Push Pressure (bar)": rtl["Maximum Push Pressure (bar)"],
+                "Maximum Actual Pressure (bar)": _nan_safe_max(ltr["Maximum Push Pressure (bar)"], rtl["Maximum Push Pressure (bar)"]),
+                "L-to-R Average Speed (mL/min)": ltr["Average Actual Speed (mL/min)"],
+                "R-to-L Average Speed (mL/min)": rtl["Average Actual Speed (mL/min)"],
+            })
+    return pd.DataFrame(output, columns=columns)
 
 
 def attach_premixing_plc_step_flags(paired_attempts, prepared_data):
-    """Tag each paired attempt with Appendix E PLC branch markers by exact (Page, Line) order."""
+    """Tag each attempt with Appendix E PLC branch markers by exact (Page, Line) order."""
     flag_cols = ["Step 40 Logged", "Step 70 Logged", "Step 100 Logged", "Step 110 Logged"]
     if paired_attempts.empty:
         return paired_attempts.copy()
@@ -1058,7 +1121,7 @@ def reverse_predict_premixing_volume_step_updated(
     initial_pressure_bar=None,
     max_pressure_bar=PREMIXING_MAX_PRESSURE_BAR,
 ):
-    """Appendix E (028500-SDS-06) PLC state-machine volume & pressure reconstruction."""
+    """Appendix E (028500-SDS-06) PLC state machine using coordinate-free R-to-L (2xV) span."""
     if paired_attempts.empty:
         return pd.DataFrame()
 
@@ -1086,10 +1149,8 @@ def reverse_predict_premixing_volume_step_updated(
             else (run_repeats if (not valid_cycles.empty and int(valid_cycles.max()) >= run_repeats) else max(0, run_repeats - 1))
         )
 
-        vol_tol_ltr = max(1.5, 0.10 * run_vol_step)
-        vol_tol_rtl = max(2.5, 0.15 * run_vol_step)
-        press_overshoot_tol = max(3.0, 0.30 * run_press_step)
-        press_hit_tol = max(2.0, 0.20 * run_press_step)
+        vol_tol = max(2.0, 0.12 * run_vol_step)
+        press_step_tol = max(3.0, 0.35 * run_press_step)
 
         # Step 0 initialization
         volume_step_number = 1
@@ -1102,7 +1163,6 @@ def reverse_predict_premixing_volume_step_updated(
             attempt_number = idx + 1
             current_cycle = int(row["Actual Logged Cycle"]) if pd.notna(row["Actual Logged Cycle"]) else None
             actual_pressure = pd.to_numeric(row["Maximum Actual Pressure (bar)"], errors="coerce")
-            actual_ltr = pd.to_numeric(row["L-to-R Pushed Volume (mL)"], errors="coerce")
             actual_rtl = pd.to_numeric(row["R-to-L Pushed Volume (mL)"], errors="coerce")
 
             step40, step70 = bool(row.get("Step 40 Logged", False)), bool(row.get("Step 70 Logged", False))
@@ -1112,10 +1172,10 @@ def reverse_predict_premixing_volume_step_updated(
             decision_source = "Initial (Step 0)"
 
             if attempt_number == 1:
-                rule = f"Step 0: Actual set volume = {volume_step_size:g} mL, Actual set pressure = {current_pressure_step:g} bar, Cycle = {cycle_base}"
+                rule = f"Step 0: V={volume_step_size:g} mL, P={current_pressure_step:g} bar, Cycle={cycle_base}"
             else:
                 prev_v, prev_p = prev_state["volume_step_size"], prev_state["pressure_step"]
-                prev_ltr, prev_rtl, prev_max_p = prev_state["ltr_vol"], prev_state["rtl_vol"], prev_state["max_pressure"]
+                prev_rtl = prev_state["rtl_vol"]
                 prev_s40, prev_s70 = prev_state["step40"], prev_state["step70"]
                 prev_s100, prev_s110 = prev_state["step100"], prev_state["step110"]
 
@@ -1128,56 +1188,45 @@ def reverse_predict_premixing_volume_step_updated(
                     volume_step_size = round(volume_step_number * run_vol_step, 4)
                     volume_stepped_up = True
                     decision_source = "PLC Step 110"
-                    rule = f"Step 110 logged: Volume +{run_vol_step:g} mL -> {volume_step_size:g} mL; pressure unchanged ({current_pressure_step:g} bar)"
+                    rule = f"Step 110 logged: Volume +{run_vol_step:g} mL -> {volume_step_size:g} mL"
 
                 # Priority 2: Explicit Step 100 or Step 40/70 pressure-stop logged
                 elif prev_s100 or prev_s40 or prev_s70:
-                    stop_tag = "Step 100" if prev_s100 else ("Step 40/70" if (prev_s40 and prev_s70) else ("Step 40" if prev_s40 else "Step 70"))
-                    decision_source = f"PLC {stop_tag}"
+                    tag = "Step 100" if prev_s100 else ("Step 40/70" if (prev_s40 and prev_s70) else ("Step 40" if prev_s40 else "Step 70"))
+                    decision_source = f"PLC {tag}"
                     if cycle_incremented:
-                        rule = f"{stop_tag} logged (Repeat): Cycle {previous_cycle} -> {current_cycle}; volume and pressure unchanged"
+                        rule = f"{tag} logged (Repeat): Cycle {previous_cycle} -> {current_cycle}"
                     elif cycle_reset:
                         current_pressure_step = min(round(current_pressure_step + run_press_step, 4), run_max_press)
                         pressure_stepped_up = True
-                        rule = f"{stop_tag} logged (Step 100 ELSE): Cycle {previous_cycle} -> {current_cycle}; Pressure +{run_press_step:g} bar -> {current_pressure_step:g} bar"
+                        rule = f"{tag} logged (Step 100 ELSE): Pressure +{run_press_step:g} bar -> {current_pressure_step:g} bar"
                     else:
-                        rule = f"{stop_tag} logged: volume and pressure unchanged"
+                        rule = f"{tag} logged: volume and pressure unchanged"
 
-                # Priority 3: Telemetry fallback when fast PLC steps were not sampled
+                # Priority 3: Coordinate-free R-to-L (2*V) + pressure-cap + cycle rules
                 else:
-                    decision_source = "Cycle/Telemetry Fallback"
+                    decision_source = "Cycle/Span Fallback"
                     expected_prev_rtl = 2.0 * prev_v
-                    ltr_reached = pd.notna(prev_ltr) and prev_ltr >= (prev_v - vol_tol_ltr)
-                    rtl_reached = pd.notna(prev_rtl) and prev_rtl >= (expected_prev_rtl - vol_tol_rtl)
-                    prev_positions_reached = (
-                        bool(ltr_reached and rtl_reached) if (pd.notna(prev_ltr) and pd.notna(prev_rtl))
-                        else (bool(rtl_reached) if pd.notna(prev_rtl) else None)
-                    )
-                    prev_hit_pressure = pd.notna(prev_max_p) and prev_max_p >= (prev_p - press_hit_tol)
-                    curr_exceeds_pressure = pd.notna(actual_pressure) and prev_p < run_max_press and actual_pressure > (prev_p + press_overshoot_tol)
-                    curr_exceeds_old_vol = (
-                        (pd.notna(actual_rtl) and actual_rtl > (expected_prev_rtl + vol_tol_rtl))
-                        or (pd.notna(actual_ltr) and actual_ltr > (expected_prev_rtl + vol_tol_rtl))
-                    )
+                    prev_reached_2v = pd.notna(prev_rtl) and prev_rtl >= (expected_prev_rtl - vol_tol)
+                    curr_exceeds_p = pd.notna(actual_pressure) and prev_p < run_max_press and actual_pressure > (prev_p + press_step_tol)
+                    curr_exceeds_2v = pd.notna(actual_rtl) and actual_rtl > (expected_prev_rtl + vol_tol)
 
                     if cycle_incremented:
-                        rule = f"Step 100 (Repeat): Cycle {previous_cycle} -> {current_cycle}; volume and pressure unchanged"
+                        rule = f"Step 100 (Repeat): Cycle {previous_cycle} -> {current_cycle}"
                     elif cycle_reset and previous_cycle < repeat_limit:
                         volume_step_number += 1
                         volume_step_size = round(volume_step_number * run_vol_step, 4)
                         volume_stepped_up = True
                         rule = f"Step 110 (Volume +{run_vol_step:g} mL -> {volume_step_size:g} mL): Cycle {previous_cycle} -> {current_cycle} before repeat limit ({repeat_limit})"
                     elif cycle_reset and previous_cycle >= repeat_limit:
-                        if curr_exceeds_pressure and not curr_exceeds_old_vol:
+                        if curr_exceeds_p and not curr_exceeds_2v:
                             take_100_else, reason = True, f"next pressure {actual_pressure:.1f} bar > prior {prev_p:g} bar"
-                        elif curr_exceeds_old_vol and not curr_exceeds_pressure:
-                            take_100_else, reason = False, f"next stroke exceeded prior 2xV ({expected_prev_rtl:g} mL)"
-                        elif prev_positions_reached is True:
-                            take_100_else, reason = False, f"prior strokes reached target (R-to-L {prev_rtl:.1f} vs 2xV {expected_prev_rtl:g} mL)"
-                        elif not prev_hit_pressure and pd.notna(prev_max_p):
-                            take_100_else, reason = False, f"prior pressure ({prev_max_p:.1f} bar) below setpoint ({prev_p:g} bar)"
+                        elif curr_exceeds_2v and not curr_exceeds_p:
+                            take_100_else, reason = False, f"next R-to-L ({actual_rtl:.1f} mL) > prior 2xV ({expected_prev_rtl:g} mL)"
+                        elif prev_reached_2v:
+                            take_100_else, reason = False, f"prior R-to-L ({prev_rtl:.1f} mL) reached 2xV ({expected_prev_rtl:g} mL)"
                         else:
-                            take_100_else, reason = True, f"prior positions not reached at repeat limit ({repeat_limit})"
+                            take_100_else, reason = True, f"prior R-to-L ({prev_rtl:.1f} mL) < 2xV ({expected_prev_rtl:g} mL) at repeat limit"
 
                         if take_100_else:
                             current_pressure_step = min(round(current_pressure_step + run_press_step, 4), run_max_press)
@@ -1189,36 +1238,14 @@ def reverse_predict_premixing_volume_step_updated(
                             volume_stepped_up = True
                             rule = f"Step 110 (Volume +{run_vol_step:g} mL -> {volume_step_size:g} mL): {reason}"
                     else:
-                        if curr_exceeds_pressure and not curr_exceeds_old_vol:
-                            current_pressure_step = min(round(current_pressure_step + run_press_step, 4), run_max_press)
-                            pressure_stepped_up = True
-                            rule = "Step 100 ELSE (Fallback - pressure exceeded prior setpoint)"
-                        elif prev_positions_reached is True or curr_exceeds_old_vol:
-                            volume_step_number += 1
-                            volume_step_size = round(volume_step_number * run_vol_step, 4)
-                            volume_stepped_up = True
-                            rule = "Step 110 (Fallback - prior 2xV reached)"
-                        else:
-                            rule = "Same volume and pressure step (cycle sequence review)"
+                        rule = "Same volume and pressure step (cycle sequence review)"
 
-            expected_ltr, expected_rtl = round(volume_step_size, 4), round(2.0 * volume_step_size, 4)
-            ltr_diff = actual_ltr - expected_ltr if pd.notna(actual_ltr) else np.nan
-            rtl_diff = actual_rtl - expected_rtl if pd.notna(actual_rtl) else np.nan
-            measured_set_vol = round(float(actual_rtl) / 2.0, 2) if pd.notna(actual_rtl) else (round(float(actual_ltr), 2) if pd.notna(actual_ltr) else np.nan)
-            curr_pos_reached = (
-                "No (Step 40/70)" if (step40 or step70)
-                else "Yes (Step 110)" if step110
-                else "Yes" if (pd.notna(actual_ltr) and pd.notna(actual_rtl) and actual_ltr >= expected_ltr - vol_tol_ltr and actual_rtl >= expected_rtl - vol_tol_rtl)
-                else "No" if (pd.notna(actual_ltr) or pd.notna(actual_rtl))
-                else "Unknown"
-            )
-
+            expected_rtl = round(2.0 * volume_step_size, 4)
             output.append({
                 **row.to_dict(),
                 "Attempt Number": attempt_number, "Previous Logged Cycle": previous_cycle,
                 "Detected Cycle Base": cycle_base, "Decision Source": decision_source,
                 "Volume step size (mL)": volume_step_size, "Volume Step Number": volume_step_number,
-                "Measured Set Volume (R-to-L / 2, mL)": measured_set_vol,
                 "Pressure Step (bar)": current_pressure_step,
                 "Selected Premixing Step Volume (mL)": run_vol_step,
                 "Selected Pressure Step (bar)": run_press_step,
@@ -1228,16 +1255,20 @@ def reverse_predict_premixing_volume_step_updated(
                 "Pressure Stepped Up": "Yes" if pressure_stepped_up else "No",
                 "Actual Maximum Pressure (bar)": actual_pressure,
                 "Normalized Maximum Pressure (bar)": normalize_premixing_pressure(actual_pressure),
-                "Expected L-to-R Volume (1xV, mL)": expected_ltr,
-                "Actual Left Volume (mL)": actual_ltr, "Left Volume Difference (mL)": ltr_diff,
                 "Expected R-to-L Volume (2xV, mL)": expected_rtl,
-                "Actual R-to-L Volume (mL)": actual_rtl, "R-to-L Volume Difference (mL)": rtl_diff,
-                "Positions Left + Right Reached": curr_pos_reached,
+                "Actual R-to-L Volume (mL)": actual_rtl,
+                "R-to-L Volume Difference (mL)": actual_rtl - expected_rtl if pd.notna(actual_rtl) else np.nan,
+                "Positions Left + Right Reached": (
+                    "No (Step 40/70)" if (step40 or step70)
+                    else "Yes (Step 110)" if step110
+                    else "Yes" if (pd.notna(actual_rtl) and actual_rtl >= expected_rtl - vol_tol)
+                    else "No" if pd.notna(actual_rtl) else "Unknown"
+                ),
             })
             prev_state = {
                 "cycle": current_cycle, "volume_step_size": volume_step_size,
-                "pressure_step": current_pressure_step, "ltr_vol": actual_ltr,
-                "rtl_vol": actual_rtl, "max_pressure": actual_pressure,
+                "pressure_step": current_pressure_step, "rtl_vol": actual_rtl,
+                "max_pressure": actual_pressure,
                 "step40": step40, "step70": step70, "step100": step100, "step110": step110,
             }
 
@@ -1940,7 +1971,7 @@ window.addEventListener('load',function(){
  legend_shape.onchange=()=>{const p=P[legend_shape.value];if(p){legend_orientation.value=p[0];legend_width.value=p[1];legend_height.value=p[2];}};
  apply_legend_settings.onclick=()=>{const o=legend_orientation.value,w=Math.max(80,parseInt(legend_width.value||'520')),h=Math.max(10,Math.min(100,parseInt(legend_height.value||'35'))),lx=parseFloat(legend_x.value),ly=parseFloat(legend_y.value),u={'showlegend':legend_show.checked,'legend.orientation':o,'legend.x':Number.isNaN(lx)?0.5:lx,'legend.y':Number.isNaN(ly)?-0.2:ly,'legend.xanchor':'center','legend.yanchor':'top','legend.font.size':parseInt(legend_font_size.value||'12'),'legend.bgcolor':toRgba(legend_bg.value,parseFloat(legend_bg_opacity.value)),'legend.bordercolor':legend_border.value,'legend.borderwidth':parseFloat(legend_border_width.value||'0'),'legend.maxheight':h/100,'legend.itemsizing':'constant'};if(o==='h'){u['legend.entrywidth']=Math.max(40,Math.round(w/3));u['legend.entrywidthmode']='pixels';}Plotly.relayout(plot,u);};
  reset_legend_settings.onclick=()=>{legend_shape.value='Horizontal rectangle';legend_orientation.value='h';legend_x.value='0.5';legend_y.value='-0.2';legend_width.value='520';legend_height.value='35';legend_font_size.value='12';legend_border_width.value='1';legend_bg.value='#ffffff';legend_bg_opacity.value='0.90';legend_border.value='#000000';legend_show.checked=true;apply_legend_settings.click();};
- apply_graph_settings.onclick=()=>{const xmin=parseFloat(x_min.value),xmax=parseFloat(x_max.value),ymin=parseFloat(y_min.value),ymax=parseFloat(y_max.value),f=font_family.value,s=parseInt(font_size.value||'12'),tw=chart_title_bold.checked?700:400,atw=axis_titles_bold.checked?700:400,anw=axis_numbers_bold.checked?700:400;const u={'font.family':f,'font.size':s,'title.font.family':f,'title.font.size':s,'title.font.weight':tw,'legend.font.family':f,'xaxis.tickfont.family':f,'xaxis.tickfont.size':s,'xaxis.tickfont.weight':anw,'xaxis.title.font.family':f,'xaxis.title.font.size':s,'xaxis.title.font.weight':atw,'yaxis.tickfont.family':f,'yaxis.tickfont.size':s,'yaxis.tickfont.weight':anw,'yaxis.title.font.family':f,'yaxis.title.font.size':s,'yaxis.title.font.weight':atw,'xaxis.showgrid':x_grid.checked,'yaxis.showgrid':y_grid.checked};if(L.yaxis2){u['yaxis2.showgrid']=y2_grid.checked;u['yaxis2.tickfont.family']=f;u['yaxis2.tickfont.size':s,'yaxis2.tickfont.weight']=anw;u['yaxis2.title.font.family']=f;u['yaxis2.title.font.size']=s;u['yaxis2.title.font.weight']=atw;}if(!Number.isNaN(xmin)&&!Number.isNaN(xmax)&&xmin<xmax)u['xaxis.range']=[xmin,xmax];if(!Number.isNaN(ymin)&&!Number.isNaN(ymax)&&ymin<ymax)u['yaxis.range']=[ymin,ymax];Plotly.relayout(plot,u);};
+ apply_graph_settings.onclick=()=>{const xmin=parseFloat(x_min.value),xmax=parseFloat(x_max.value),ymin=parseFloat(y_min.value),ymax=parseFloat(y_max.value),f=font_family.value,s=parseInt(font_size.value||'12'),tw=chart_title_bold.checked?700:400,atw=axis_titles_bold.checked?700:400,anw=axis_numbers_bold.checked?700:400;const u={'font.family':f,'font.size':s,'title.font.family':f,'title.font.size':s,'title.font.weight':tw,'legend.font.family':f,'xaxis.tickfont.family':f,'xaxis.tickfont.size':s,'xaxis.tickfont.weight':anw,'xaxis.title.font.family':f,'xaxis.title.font.size':s,'xaxis.title.font.weight':atw,'yaxis.tickfont.family':f,'yaxis.tickfont.size':s,'yaxis.tickfont.weight':anw,'yaxis.title.font.family':f,'yaxis.title.font.size':s,'yaxis.title.font.weight':atw,'xaxis.showgrid':x_grid.checked,'yaxis.showgrid':y_grid.checked};if(L.yaxis2){u['yaxis2.showgrid']=y2_grid.checked;u['yaxis2.tickfont.family']=f;u['yaxis2.tickfont.size']=s;u['yaxis2.tickfont.weight']=anw;u['yaxis2.title.font.family']=f;u['yaxis2.title.font.size']=s;u['yaxis2.title.font.weight']=atw;}if(!Number.isNaN(xmin)&&!Number.isNaN(xmax)&&xmin<xmax)u['xaxis.range']=[xmin,xmax];if(!Number.isNaN(ymin)&&!Number.isNaN(ymax)&&ymin<ymax)u['yaxis.range']=[ymin,ymax];Plotly.relayout(plot,u);};
  auto_scale.onclick=()=>{Plotly.relayout(plot,{'xaxis.autorange':true,'yaxis.autorange':true});x_min.value='';x_max.value='';y_min.value='';y_max.value='';};
 });
 </script>
@@ -2501,9 +2532,9 @@ def main():
     elif active == "premixing_updated":
         st.markdown("#### premixing_updated (Appendix E 028500-SDS-06 PLC State-Machine Logic)")
         st.caption(
-            f"Cylinder diameter = {PREMIXING_CYLINDER_DIAMETER_MM:g} mm. Step 0 initializes Actual set volume = Volume step size, "
-            "Actual set pressure = Pressure step size, CurrentCycle = 1. Step 30/35 moves L-to-R (1xV), Step 60/65 moves R-to-L (2xV), "
-            "and Step 90 branches to Step 110 (Volume += dV, Cycle = 1) or Step 100 (Repeat / Pressure += dP & Cycle = 1)."
+            f"Cylinder diameter = {PREMIXING_CYLINDER_DIAMETER_MM:g} mm. Pairs Step 35 (L-to-R) -> Step 65 (R-to-L) "
+            "strokes, checks explicit PLC Steps 40/70/100/110 first, and uses coordinate-free R-to-L (2xV) span "
+            "with pressure-cap rules on terminal cycle resets."
         )
         if premix_upd_summary.empty:
             st.warning("No updated Premixing volume-step analysis was generated.")
