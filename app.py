@@ -24,7 +24,7 @@ MAX_UPLOAD_FILES = 20
 CACHE_TTL_SECONDS = 1800
 CACHE_MAX_REPORTS = 20
 EXCEL_WIDTH_SAMPLE_ROWS = 500
-APP_SCHEMA_VERSION = "2026.12.15-premixing-appendix-e-v57"
+APP_SCHEMA_VERSION = "2026.12.15-premixing-appendix-e-v58"
 DATE = r"\d{2}/\d{2}/\d{4}"
 TIME = r"\d{2}:\d{2}:\d{2}"
 DATALOG_COLUMNS = {
@@ -701,7 +701,7 @@ def _assign_directional_block_ids(data, split_on_cycle_change=False):
     return data
 
 
-def _summarize_directional_blocks_core(prepared_data):
+def _summarize_directional_blocks_core(prepared_data, use_last_cycle=False):
     columns = [
         "Extruder", "Run Number", "Directional Block ID", "Logged Cycle", "Direction",
         "Start Date & Time", "End Date & Time", "Duration (s)",
@@ -744,7 +744,12 @@ def _summarize_directional_blocks_core(prepared_data):
 
             duration = (end["Date & Time"] - start["Date & Time"]).total_seconds()
             cycles = group["Current Cycle"].dropna()
-            logged_cycle = int(cycles.mode().iloc[0]) if not cycles.empty else pd.NA
+            if cycles.empty:
+                logged_cycle = pd.NA
+            elif use_last_cycle:
+                logged_cycle = int(cycles.iloc[-1])
+            else:
+                logged_cycle = int(cycles.mode().iloc[0])
             vol_diff = abs(pushed - received) if pd.notna(pushed) and pd.notna(received) else np.nan
             output.append({
                 "Extruder": int(extruder), "Run Number": int(run_number),
@@ -787,7 +792,7 @@ def prepare_premixing_engineering_data(premixing_data):
 
 
 def summarize_premixing_directional_blocks(prepared_data):
-    return _summarize_directional_blocks_core(prepared_data)
+    return _summarize_directional_blocks_core(prepared_data, use_last_cycle=False)
 
 
 def pair_premixing_bidirectional_attempts(directional):
@@ -940,7 +945,7 @@ def reverse_predict_premixing_volume_step(
 
 
 # =============================================================================
-# UPDATED PREMIXING PIPELINE (APPENDIX E 028500-SDS-06 + SELF-HEALING PRESSURE)
+# UPDATED PREMIXING PIPELINE (APPENDIX E 028500-SDS-06 + SETTLED CYCLE & STEP 100 ELSE)
 # =============================================================================
 
 def prepare_premixing_engineering_data_updated(premixing_data):
@@ -979,11 +984,12 @@ def prepare_premixing_engineering_data_updated(premixing_data):
 
 
 def summarize_premixing_directional_blocks_updated(prepared_data):
-    return _summarize_directional_blocks_core(prepared_data)
+    """Use the settled Current Cycle at the end of each stroke to avoid stale boundary cycles."""
+    return _summarize_directional_blocks_core(prepared_data, use_last_cycle=True)
 
 
 def pair_premixing_bidirectional_attempts_updated(directional):
-    """Pair each Step 35 (L-to-R) with its matching Step 65 (R-to-L)."""
+    """Pair each Step 35 (L-to-R) with its matching Step 65 (R-to-L), using Step 65's settled cycle."""
     columns = [
         "Extruder", "Run Number", "Bidirectional Attempt ID", "Pairing Status",
         "Start Date & Time", "End Date & Time",
@@ -1036,9 +1042,10 @@ def pair_premixing_bidirectional_attempts_updated(directional):
                 pd.notna(first["Logged Cycle"]) and pd.notna(second["Logged Cycle"])
                 and int(first["Logged Cycle"]) == int(second["Logged Cycle"])
             )
+            # Prefer Step 65 (R-to-L) settled cycle because CurrentCycle only updates after Step 65.
             actual_cycle = (
-                int(first["Logged Cycle"]) if pd.notna(first["Logged Cycle"])
-                else int(second["Logged Cycle"]) if pd.notna(second["Logged Cycle"]) else pd.NA
+                int(second["Logged Cycle"]) if pd.notna(second["Logged Cycle"])
+                else int(first["Logged Cycle"]) if pd.notna(first["Logged Cycle"]) else pd.NA
             )
             output.append({
                 "Extruder": int(extruder), "Run Number": int(run_number),
@@ -1121,7 +1128,7 @@ def reverse_predict_premixing_volume_step_updated(
     initial_pressure_bar=None,
     max_pressure_bar=PREMIXING_MAX_PRESSURE_BAR,
 ):
-    """Appendix E (028500-SDS-06) PLC state machine with self-healing pressure-step sync."""
+    """Appendix E (028500-SDS-06) PLC state machine with settled cycle & Step 100 ELSE pressure-step tracking."""
     if paired_attempts.empty:
         return pd.DataFrame()
 
@@ -1198,15 +1205,16 @@ def reverse_predict_premixing_volume_step_updated(
                     rule = f"Step 110 logged: Volume +{run_vol_step:g} mL -> {volume_step_size:g} mL"
 
                 # Priority 2: Explicit Step 100 or Step 40/70 pressure-stop logged
+                # Step 100 only has two exits: Repeat (Cycle+1) or ELSE (Pressure += dP, Cycle=1).
                 elif prev_s100 or prev_s40 or prev_s70:
                     tag = "Step 100" if prev_s100 else ("Step 40/70" if (prev_s40 and prev_s70) else ("Step 40" if prev_s40 else "Step 70"))
                     decision_source = f"PLC {tag}"
                     if cycle_incremented:
                         rule = f"{tag} logged (Repeat): Cycle {previous_cycle} -> {current_cycle}"
-                    elif cycle_reset and previous_cycle >= repeat_limit:
+                    elif cycle_reset:
                         current_pressure_step = min(round(current_pressure_step + run_press_step, 4), run_max_press)
                         pressure_stepped_up = True
-                        rule = f"{tag} logged (Step 100 ELSE): Pressure +{run_press_step:g} bar -> {current_pressure_step:g} bar"
+                        rule = f"{tag} logged (Step 100 ELSE): Cycle {previous_cycle} -> {current_cycle}; Pressure +{run_press_step:g} bar -> {current_pressure_step:g} bar"
                     else:
                         rule = f"{tag} logged: volume and pressure unchanged"
 
@@ -2112,7 +2120,7 @@ def process_uploaded_report(file_name, pdf_bytes, schema_version, extraction_eng
     premix_summary = build_premixing_volume_step_summary(premix_prediction)
     record("Premixing calculations (present)", t0, f"{len(pdata):,} rows | {len(premix_prediction):,} attempts")
 
-    # 2) Updated Appendix E Premixing pipeline + self-healing pressure sync + side-by-side diffs
+    # 2) Updated Appendix E Premixing pipeline + settled cycle & Step 100 ELSE + side-by-side diffs
     t0 = time.perf_counter()
     premix_upd_prepared = prepare_premixing_engineering_data_updated(pdata)
     premix_upd_blocks = summarize_premixing_directional_blocks_updated(premix_upd_prepared)
@@ -2548,11 +2556,11 @@ def main():
                 p2.download_button("Download Interactive Premixing HTML", st.session_state[pkey], f"{bn}_ext_{sel_pe}_run_{sel_pr}_premixing_plot.html", "text/html", key=f"download_{pkey}", on_click="ignore")
 
     elif active == "premixing_updated":
-        st.markdown("#### premixing_updated (Appendix E 028500-SDS-06 + Self-Healing Pressure Sync)")
+        st.markdown("#### premixing_updated (Appendix E 028500-SDS-06 + Settled Cycle & Step 100 ELSE)")
         st.caption(
             f"Cylinder diameter = {PREMIXING_CYLINDER_DIAMETER_MM:g} mm. Pairs Step 35 (L-to-R) -> Step 65 (R-to-L) "
-            "strokes, checks explicit PLC Steps 40/70/100/110 first, uses coordinate-free R-to-L (2xV) span "
-            "on terminal cycle resets, and self-heals Pressure Step whenever actual loadcell pressure exceeds the tracked setpoint."
+            "strokes using each stroke's settled end-of-block cycle (preferring Step 65), applies explicit PLC "
+            "Steps 40/70/100/110 directly on cycle resets, and self-heals Pressure Step if loadcell pressure exceeds the setpoint."
         )
         if premix_upd_summary.empty:
             st.warning("No updated Premixing volume-step analysis was generated.")
