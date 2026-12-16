@@ -24,7 +24,7 @@ MAX_UPLOAD_FILES = 20
 CACHE_TTL_SECONDS = 1800
 CACHE_MAX_REPORTS = 20
 EXCEL_WIDTH_SAMPLE_ROWS = 500
-APP_SCHEMA_VERSION = "2026.12.15-premixing-appendix-e-v56"
+APP_SCHEMA_VERSION = "2026.12.15-premixing-appendix-e-v57"
 DATE = r"\d{2}/\d{2}/\d{4}"
 TIME = r"\d{2}:\d{2}:\d{2}"
 DATALOG_COLUMNS = {
@@ -940,7 +940,7 @@ def reverse_predict_premixing_volume_step(
 
 
 # =============================================================================
-# UPDATED PREMIXING PIPELINE (APPENDIX E 028500-SDS-06 COORDINATE-FREE 2xV)
+# UPDATED PREMIXING PIPELINE (APPENDIX E 028500-SDS-06 + SELF-HEALING PRESSURE)
 # =============================================================================
 
 def prepare_premixing_engineering_data_updated(premixing_data):
@@ -983,7 +983,7 @@ def summarize_premixing_directional_blocks_updated(prepared_data):
 
 
 def pair_premixing_bidirectional_attempts_updated(directional):
-    """Pair each Step 35 (L-to-R) with its matching Step 65 (R-to-L) without emitting fake single-stroke attempts."""
+    """Pair each Step 35 (L-to-R) with its matching Step 65 (R-to-L)."""
     columns = [
         "Extruder", "Run Number", "Bidirectional Attempt ID", "Pairing Status",
         "Start Date & Time", "End Date & Time",
@@ -1121,7 +1121,7 @@ def reverse_predict_premixing_volume_step_updated(
     initial_pressure_bar=None,
     max_pressure_bar=PREMIXING_MAX_PRESSURE_BAR,
 ):
-    """Appendix E (028500-SDS-06) PLC state machine using coordinate-free R-to-L (2xV) span."""
+    """Appendix E (028500-SDS-06) PLC state machine with self-healing pressure-step sync."""
     if paired_attempts.empty:
         return pd.DataFrame()
 
@@ -1150,20 +1150,27 @@ def reverse_predict_premixing_volume_step_updated(
         )
 
         vol_tol = max(2.0, 0.12 * run_vol_step)
-        press_step_tol = max(3.0, 0.35 * run_press_step)
+        press_overshoot_tol = max(3.0, 0.35 * run_press_step)
 
-        # Step 0 initialization
+        # Step 0 initialization; sync up if early fast low-pressure attempts were missed.
         volume_step_number = 1
         volume_step_size = round(run_vol_step, 4)
-        current_pressure_step = float(run_init_press) if run_init_press is not None else float(run_press_step)
-        prev_state = None
+        base_press = float(run_init_press) if run_init_press is not None else float(run_press_step)
+        first_p = pd.to_numeric(ordered.loc[0, "Maximum Actual Pressure (bar)"], errors="coerce")
+        inferred_first_p = premixing_recipe_pressure_step(first_p, run_press_step, base_press, run_max_press)
+        if pd.notna(first_p) and pd.notna(inferred_first_p) and first_p > (base_press + press_overshoot_tol):
+            current_pressure_step = max(base_press, float(inferred_first_p))
+        else:
+            current_pressure_step = base_press
 
+        prev_state = None
         for idx in range(len(ordered)):
             row = ordered.iloc[idx]
             attempt_number = idx + 1
             current_cycle = int(row["Actual Logged Cycle"]) if pd.notna(row["Actual Logged Cycle"]) else None
             actual_pressure = pd.to_numeric(row["Maximum Actual Pressure (bar)"], errors="coerce")
             actual_rtl = pd.to_numeric(row["R-to-L Pushed Volume (mL)"], errors="coerce")
+            inferred_p = premixing_recipe_pressure_step(actual_pressure, run_press_step, base_press, run_max_press)
 
             step40, step70 = bool(row.get("Step 40 Logged", False)), bool(row.get("Step 70 Logged", False))
             step100, step110 = bool(row.get("Step 100 Logged", False)), bool(row.get("Step 110 Logged", False))
@@ -1182,7 +1189,7 @@ def reverse_predict_premixing_volume_step_updated(
                 cycle_incremented = current_cycle is not None and previous_cycle is not None and current_cycle > previous_cycle
                 cycle_reset = current_cycle is not None and previous_cycle is not None and current_cycle == cycle_base and previous_cycle >= cycle_base
 
-                # Priority 1: Explicit Step 110 logged -> Volume += dV
+                # Priority 1: Explicit Step 110 logged -> Volume += dV, Pressure unchanged
                 if prev_s110 and not prev_s100:
                     volume_step_number += 1
                     volume_step_size = round(volume_step_number * run_vol_step, 4)
@@ -1196,7 +1203,7 @@ def reverse_predict_premixing_volume_step_updated(
                     decision_source = f"PLC {tag}"
                     if cycle_incremented:
                         rule = f"{tag} logged (Repeat): Cycle {previous_cycle} -> {current_cycle}"
-                    elif cycle_reset:
+                    elif cycle_reset and previous_cycle >= repeat_limit:
                         current_pressure_step = min(round(current_pressure_step + run_press_step, 4), run_max_press)
                         pressure_stepped_up = True
                         rule = f"{tag} logged (Step 100 ELSE): Pressure +{run_press_step:g} bar -> {current_pressure_step:g} bar"
@@ -1208,7 +1215,7 @@ def reverse_predict_premixing_volume_step_updated(
                     decision_source = "Cycle/Span Fallback"
                     expected_prev_rtl = 2.0 * prev_v
                     prev_reached_2v = pd.notna(prev_rtl) and prev_rtl >= (expected_prev_rtl - vol_tol)
-                    curr_exceeds_p = pd.notna(actual_pressure) and prev_p < run_max_press and actual_pressure > (prev_p + press_step_tol)
+                    curr_exceeds_p = pd.notna(actual_pressure) and prev_p < run_max_press and actual_pressure > (prev_p + press_overshoot_tol)
                     curr_exceeds_2v = pd.notna(actual_rtl) and actual_rtl > (expected_prev_rtl + vol_tol)
 
                     if cycle_incremented:
@@ -1239,6 +1246,17 @@ def reverse_predict_premixing_volume_step_updated(
                             rule = f"Step 110 (Volume +{run_vol_step:g} mL -> {volume_step_size:g} mL): {reason}"
                     else:
                         rule = "Same volume and pressure step (cycle sequence review)"
+
+                # Physical floor sync: PLC cannot exceed its own Actual step pressure beyond overshoot tolerance.
+                if (
+                    pd.notna(actual_pressure)
+                    and pd.notna(inferred_p)
+                    and actual_pressure > (current_pressure_step + press_overshoot_tol)
+                    and inferred_p > current_pressure_step
+                ):
+                    current_pressure_step = min(float(inferred_p), run_max_press)
+                    pressure_stepped_up = True
+                    rule += f" | Synced P -> {current_pressure_step:g} bar from actual {actual_pressure:.1f} bar"
 
             expected_rtl = round(2.0 * volume_step_size, 4)
             output.append({
@@ -2094,7 +2112,7 @@ def process_uploaded_report(file_name, pdf_bytes, schema_version, extraction_eng
     premix_summary = build_premixing_volume_step_summary(premix_prediction)
     record("Premixing calculations (present)", t0, f"{len(pdata):,} rows | {len(premix_prediction):,} attempts")
 
-    # 2) Updated Appendix E Premixing pipeline + side-by-side diffs
+    # 2) Updated Appendix E Premixing pipeline + self-healing pressure sync + side-by-side diffs
     t0 = time.perf_counter()
     premix_upd_prepared = prepare_premixing_engineering_data_updated(pdata)
     premix_upd_blocks = summarize_premixing_directional_blocks_updated(premix_upd_prepared)
@@ -2530,11 +2548,11 @@ def main():
                 p2.download_button("Download Interactive Premixing HTML", st.session_state[pkey], f"{bn}_ext_{sel_pe}_run_{sel_pr}_premixing_plot.html", "text/html", key=f"download_{pkey}", on_click="ignore")
 
     elif active == "premixing_updated":
-        st.markdown("#### premixing_updated (Appendix E 028500-SDS-06 PLC State-Machine Logic)")
+        st.markdown("#### premixing_updated (Appendix E 028500-SDS-06 + Self-Healing Pressure Sync)")
         st.caption(
             f"Cylinder diameter = {PREMIXING_CYLINDER_DIAMETER_MM:g} mm. Pairs Step 35 (L-to-R) -> Step 65 (R-to-L) "
-            "strokes, checks explicit PLC Steps 40/70/100/110 first, and uses coordinate-free R-to-L (2xV) span "
-            "with pressure-cap rules on terminal cycle resets."
+            "strokes, checks explicit PLC Steps 40/70/100/110 first, uses coordinate-free R-to-L (2xV) span "
+            "on terminal cycle resets, and self-heals Pressure Step whenever actual loadcell pressure exceeds the tracked setpoint."
         )
         if premix_upd_summary.empty:
             st.warning("No updated Premixing volume-step analysis was generated.")
